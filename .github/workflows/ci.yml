@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # A merge made with GITHUB_TOKEN starts no push run, so a run can be started by hand.
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # `nix flake check` builds the checks for the runner's own system (`checks.default`, whose build
+  # runs `cargo test --workspace`) and leaves the other systems out ("omitted these incompatible
+  # systems"), so the matrix runs it once on each Linux system. macOS is checked by hand.
+  nix:
+    name: nix(${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+
+      # flake.lock must be committed and current: do not resolve the inputs again here.
+      - name: nix flake check
+        run: nix flake check --no-update-lock-file --print-build-logs

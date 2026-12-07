@@ -44,6 +44,12 @@ pub fn send(dirs: &Dirs, config: &Config, req: &SendRequest, now: DateTime<Local
     if !is_safe_id(&session_id) {
         bail!("セッションの id の形が違う: {session_id}");
     }
+    // 別の会話のファイルを渡されて、同じ id の写しを上書きしないように。
+    if let Some(found) = reply.session_id.as_deref()
+        && found != session_id
+    {
+        bail!("transcript のセッション({found})が指定({session_id})と違う");
+    }
     let cwd = req
         .cwd
         .clone()
@@ -248,6 +254,18 @@ mod tests {
         fs::write(d.inbox(), "").unwrap();
         assert!(send(&d, &Config::default(), &request(path), Local::now()).is_err());
         assert!(Findings::new(&d).list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_transcript_of_another_session_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dirs(tmp.path());
+        let path = tmp.path().join("other.jsonl");
+        write_transcript(&path, tmp.path());
+        let mut req = request(path);
+        req.session_id = Some("s-2".into());
+        assert!(send(&d, &Config::default(), &req, Local::now()).is_err());
+        assert!(!d.transcripts().exists());
     }
 
     #[test]

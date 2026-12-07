@@ -250,7 +250,8 @@ fn user_kind(rec: &Value) -> UserKind {
 
 /// `/jr`・`/jr 2`・`/ja-readability:jr` と、展開後の `<command-name>/jr</command-name>` を当てる。
 fn is_jr_invocation(text: &str) -> bool {
-    let name = if let Some(rest) = text.split("<command-name>").nth(1) {
+    let name = if text.starts_with("<command-") {
+        let rest = text.split("<command-name>").nth(1).unwrap_or("");
         rest.split("</command-name>").next().unwrap_or("")
     } else if let Some(rest) = text.strip_prefix('/') {
         rest.split_whitespace().next().unwrap_or("")
@@ -425,6 +426,13 @@ mod tests {
         assert!(nth_reply_from_end(&path, 3).is_err());
         assert!(nth_reply_from_end(&path, 0).is_err());
         assert!(nth_reply_from_end(&tmp.path().join("none.jsonl"), 1).is_err());
+    }
+
+    #[test]
+    fn a_pasted_command_name_inside_a_prompt_is_a_normal_prompt() {
+        let pasted = "ログ: <command-name>/jr</command-name> が出た";
+        let r = replies(&[user("q"), text("a1", "A"), user(pasted), text("a2", "B")]);
+        assert_eq!(r.len(), 2);
     }
 
     #[test]

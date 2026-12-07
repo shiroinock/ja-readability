@@ -216,6 +216,24 @@ fn send_by_session_finds_the_transcript_under_the_claude_config_dir() {
 }
 
 #[test]
+fn an_empty_session_argument_falls_back_to_the_environment() {
+    let env = Env::new();
+    env.write_transcript("s-7", env.root.path());
+    let out = env
+        .jr()
+        .env("CLAUDE_CODE_SESSION_ID", "s-7")
+        .args(["send", "--session", ""])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(only_finding(&env)["session"]["sessionId"], "s-7");
+}
+
+#[test]
 fn send_without_a_session_fails_and_orca_sessions_are_marked() {
     let env = Env::new();
     let out = env.jr().args(["send"]).output().unwrap();

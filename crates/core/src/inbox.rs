@@ -72,12 +72,14 @@ impl Inbox {
             if !is_item {
                 continue;
             }
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("{} を読めない", path.display()))?;
-            items.push(
-                serde_json::from_str::<Item>(&text)
-                    .with_context(|| format!("{} の形が合わない", path.display()))?,
-            );
+            // 壊れた 1 件で全体を止めない。警告にして飛ばす。
+            match fs::read_to_string(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|t| Ok(serde_json::from_str::<Item>(&t)?))
+            {
+                Ok(item) => items.push(item),
+                Err(e) => eprintln!("jr: 警告: {} を読めないので飛ばす: {e:#}", path.display()),
+            }
         }
         items.sort_by(|a, b| a.finding_id.cmp(&b.finding_id));
         Ok(items)
@@ -134,6 +136,17 @@ mod tests {
         fs::write(inbox.dir.join(".tmp-abc"), "{").unwrap();
         fs::write(inbox.dir.join(".tmp-abc.json"), "{").unwrap();
         assert!(inbox.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_broken_item_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inbox = inbox(tmp.path());
+        inbox
+            .put(&Item::new("2026-12-07-0001".into(), "t".into()))
+            .unwrap();
+        fs::write(inbox.dir.join("2026-12-07-0002.json"), "{").unwrap();
+        assert_eq!(inbox.list().unwrap().len(), 1);
     }
 
     #[test]

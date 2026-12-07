@@ -51,7 +51,7 @@ struct SendArgs {
     #[arg(long, default_value_t = 1)]
     back: usize,
     /// `/jr` に続けて打った文字(空なら直前、`2` なら 2 個前)。スキルの控えの形が使う。
-    #[arg(long, conflicts_with = "back")]
+    #[arg(long, conflicts_with = "back", allow_hyphen_values = true)]
     args: Option<String>,
 }
 
@@ -104,6 +104,7 @@ fn request_from_args(args: &SendArgs) -> Result<SendRequest> {
     let session = args
         .session
         .clone()
+        .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
         .filter(|s| !s.is_empty());
     let transcript_path = match (&args.transcript, &session) {

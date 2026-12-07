@@ -1,6 +1,6 @@
 ---
 name: jr
-description: 読みづらかった直前の応答を ja-readability に送る(/jr、2 つ前の応答なら /jr 2)。
+description: 読みづらかった直前の応答を ja-readability に送る(/jr。2 つ前の応答なら /jr 2 だが、hook が使えない環境では引数は使えず、直前の応答だけを送る)。
 disable-model-invocation: true
 ---
 

@@ -113,8 +113,9 @@ fn request_from_args(args: &SendArgs) -> Result<SendRequest> {
         (None, None) => bail!("--session か --transcript が要る"),
     };
     Ok(SendRequest {
+        // `--transcript` だけのときは None(ファイル名から決まる)。
         session_id: if args.transcript.is_some() {
-            args.session.clone()
+            args.session.clone().filter(|s| !s.is_empty())
         } else {
             session
         },

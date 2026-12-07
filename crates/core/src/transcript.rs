@@ -127,6 +127,7 @@ where
                 }
                 UserKind::Ignore => {}
             },
+            Some("assistant") if is_synthetic(&rec) => {}
             Some("assistant") => {
                 let t = current.get_or_insert_with(Turn::default);
                 let blocks = text_blocks(&rec);
@@ -192,6 +193,12 @@ fn text_blocks(rec: &Value) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Claude Code 自身が書く記録(API エラーの文など)は、モデルの返事ではない。
+fn is_synthetic(rec: &Value) -> bool {
+    rec.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+        || rec.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>")
 }
 
 fn has_tool_use(rec: &Value) -> bool {
@@ -433,6 +440,15 @@ mod tests {
         let pasted = "ログ: <command-name>/jr</command-name> が出た";
         let r = replies(&[user("q"), text("a1", "A"), user(pasted), text("a2", "B")]);
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn synthetic_api_error_records_are_not_replies() {
+        let mut err = text("e1", "API Error: 529 overloaded");
+        err["isApiErrorMessage"] = json!(true);
+        let r = replies(&[user("q"), text("a1", "本物"), err]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].text, "本物");
     }
 
     #[test]

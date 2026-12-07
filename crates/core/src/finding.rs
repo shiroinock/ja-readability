@@ -288,15 +288,6 @@ impl Findings {
         }
     }
 
-    /// 予約だけで中身が無いファイルを消す(保存に失敗したあとの後始末)。
-    pub fn release(&self, id: &str) {
-        if let Ok(path) = self.path_of(id)
-            && fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false)
-        {
-            let _ = fs::remove_file(path);
-        }
-    }
-
     /// id の昇順。壊れたファイルは飛ばさず、エラーで知らせる。
     pub fn list(&self) -> Result<Vec<Finding>> {
         let mut ids = Vec::new();
@@ -453,7 +444,7 @@ mod tests {
         assert_eq!(store.reserve("2026-12-07").unwrap(), "2026-12-07-0001");
         assert_eq!(store.reserve("2026-12-07").unwrap(), "2026-12-07-0002");
         assert_eq!(store.reserve("2026-12-08").unwrap(), "2026-12-08-0001");
-        store.release("2026-12-07-0002");
+        store.discard("2026-12-07-0002");
         assert_eq!(store.reserve("2026-12-07").unwrap(), "2026-12-07-0002");
     }
 
@@ -469,16 +460,6 @@ mod tests {
         fs::write(dir.join("2026-12-07-9999.json"), "").unwrap();
         assert!(store.reserve("2026-12-07").is_err());
         assert!(!dir.join("2026-12-07-10000.json").exists());
-    }
-
-    #[test]
-    fn release_keeps_a_saved_finding() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Findings::new(&dirs(tmp.path()));
-        let id = store.reserve("2026-12-07").unwrap();
-        store.save(&sample(&id)).unwrap();
-        store.release(&id);
-        assert!(store.load(&id).is_ok());
     }
 
     #[test]

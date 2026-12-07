@@ -36,19 +36,24 @@ pub struct Sent {
 
 pub fn send(dirs: &Dirs, config: &Config, req: &SendRequest, now: DateTime<Local>) -> Result<Sent> {
     let reply = transcript::nth_reply_from_end(&req.transcript_path, req.back)?;
-    let session_id = req
-        .session_id
-        .clone()
-        .or_else(|| reply.session_id.clone())
-        .context("セッションの id が分からない")?;
+    // セッションの id は、transcript のファイル名(`<id>.jsonl`)で決まる。中の記録の `sessionId` は、
+    // 再開・分岐したセッションでは前の会話の id のことがあるので、比べに使わない。
+    let stem = req
+        .transcript_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+    let session_id = match (req.session_id.clone().filter(|s| !s.is_empty()), stem) {
+        (Some(given), Some(stem)) if given != stem => {
+            // 別の会話のファイルを渡されて、同じ id の写しを上書きしないように。
+            bail!("transcript のファイル名({stem})が指定のセッション({given})と違う")
+        }
+        (Some(given), _) => given,
+        (None, Some(stem)) => stem,
+        (None, None) => bail!("セッションの id が分からない"),
+    };
     if !is_safe_id(&session_id) {
         bail!("セッションの id の形が違う: {session_id}");
-    }
-    // 別の会話のファイルを渡されて、同じ id の写しを上書きしないように。
-    if let Some(found) = reply.session_id.as_deref()
-        && found != session_id
-    {
-        bail!("transcript のセッション({found})が指定({session_id})と違う");
     }
     let cwd = req
         .cwd
@@ -213,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn session_id_falls_back_to_the_transcript() {
+    fn session_id_falls_back_to_the_file_name() {
         let tmp = tempfile::tempdir().unwrap();
         let d = dirs(tmp.path());
         let path = tmp.path().join("x.jsonl");
@@ -222,7 +227,21 @@ mod tests {
         req.session_id = None;
         let sent = send(&d, &Config::default(), &req, Local::now()).unwrap();
         let f = Findings::new(&d).load(&sent.finding_id).unwrap();
-        assert_eq!(f.session.unwrap().session_id, "s-1");
+        assert_eq!(f.session.unwrap().session_id, "x");
+    }
+
+    #[test]
+    fn a_forked_session_whose_records_carry_the_old_id_still_sends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dirs(tmp.path());
+        let path = tmp.path().join("s-2.jsonl"); // 記録の sessionId は s-1(前の会話の写し)
+        write_transcript(&path, tmp.path());
+        let mut req = request(path);
+        req.session_id = Some("s-2".into());
+        let sent = send(&d, &Config::default(), &req, Local::now()).unwrap();
+        assert!(d.resolve("transcripts/s-2.jsonl").is_file());
+        let f = Findings::new(&d).load(&sent.finding_id).unwrap();
+        assert_eq!(f.session.unwrap().session_id, "s-2");
     }
 
     #[test]

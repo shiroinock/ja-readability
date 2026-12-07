@@ -1,0 +1,17 @@
+{
+  "description": "/jr を打つと、直前の応答を jr send に渡して展開を止める(モデルには何も渡らない)",
+  "hooks": {
+    "UserPromptExpansion": [
+      {
+        "matcher": "^(.*:)?jr$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "jr send --hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

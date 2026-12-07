@@ -1,0 +1,8 @@
+{
+  "name": "ja-readability",
+  "version": "0.1.0",
+  "description": "読みづらかった Claude の応答を、/jr で ja-readability に送る。hook が送るので、モデルのトークンは使わない",
+  "author": {
+    "name": "shiroinock"
+  }
+}

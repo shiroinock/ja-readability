@@ -1,0 +1,12 @@
+/target
+/result
+
+# 手元のデータ(指摘・ルール・会話の写し)は公開のリポジトリに入れない。
+# 置き場は $XDG_DATA_HOME/ja-readability/ なので、誤ってここに置いたときのための網。
+*.jsonl
+findings/
+transcripts/
+inbox/
+rules.json
+ja-readability.md
+.direnv/

@@ -1,0 +1,271 @@
+//! `jr` の実行ファイルを、本物のプロセスとして流す試験。
+//!
+//! 置き場は XDG の環境変数で一時フォルダに向け、`HOME` も一時フォルダにする(手元の
+//! `~/.claude` や `~/.local/share` には触らない)。ネットワークには出ない。会話の写しはすべて作り物。
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+
+struct Env {
+    root: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        Self {
+            root: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+
+    fn jr(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jr"));
+        c.env_clear()
+            .env("HOME", self.path("home"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_CACHE_HOME", self.path("cache"));
+        c
+    }
+
+    fn run_with_stdin(&self, mut cmd: Command, stdin: &str) -> Output {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    /// 作り物の会話。応答は 2 つ(古い・新しい)。
+    fn write_transcript(&self, session: &str, dir: &Path) -> PathBuf {
+        let path = self.path(&format!(
+            "home/.claude/projects/-work-example-app/{session}.jsonl"
+        ));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rec = |ty: &str, uuid: &str, content: Value| {
+            json!({"type":ty,"uuid":uuid,"sessionId":session,"cwd":dir,"gitBranch":"main","version":"2.0.0",
+                   "message":{"role":ty,"model":"claude-example","content":content}})
+        };
+        let lines = [
+            rec("user", "u1", json!("parseDate を直して")),
+            rec(
+                "assistant",
+                "a1",
+                json!([{"type":"text","text":"古い応答です。"}]),
+            ),
+            rec("user", "u2", json!("もう一つ")),
+            rec(
+                "assistant",
+                "a2",
+                json!([{"type":"text","text":"それを直したので、上記の問題は解消されました。"}]),
+            ),
+        ];
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&path, body).unwrap();
+        path
+    }
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8(o.stdout.clone()).unwrap()
+}
+
+fn only_finding(env: &Env) -> Value {
+    let dir = env.path("data/ja-readability/findings/2026");
+    let year = fs::read_dir(env.path("data/ja-readability/findings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let _ = dir;
+    let mut files: Vec<_> = fs::read_dir(year)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 1, "{files:?}");
+    serde_json::from_str(&fs::read_to_string(&files[0]).unwrap()).unwrap()
+}
+
+#[test]
+fn hook_blocks_the_expansion_and_fills_the_inbox() {
+    let env = Env::new();
+    let repo = env.path("example-app");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let transcript = env.write_transcript("s-1", &repo);
+    let input = json!({
+        "session_id": "s-1", "transcript_path": transcript, "cwd": repo,
+        "hook_event_name": "UserPromptExpansion", "expansion_type": "slash_command",
+        "command_name": "jr", "command_args": "", "prompt": "/jr"
+    });
+    let mut cmd = env.jr();
+    cmd.args(["send", "--hook"]);
+    let out = env.run_with_stdin(cmd, &input.to_string());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["decision"], "block");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("ja-readability に送った(2026-"),
+        "{reason}"
+    );
+
+    let f = only_finding(&env);
+    assert_eq!(
+        f["original"],
+        "それを直したので、上記の問題は解消されました。"
+    );
+    assert_eq!(f["status"], "draft");
+    assert_eq!(f["project"]["name"], "example-app");
+    assert_eq!(f["session"]["sessionId"], "s-1");
+    assert_eq!(f["source"], "claude-code");
+    assert!(
+        env.path("data/ja-readability/transcripts/s-1.jsonl")
+            .is_file()
+    );
+
+    let list = env.jr().arg("inbox").output().unwrap();
+    assert!(stdout(&list).starts_with(f["id"].as_str().unwrap()));
+}
+
+#[test]
+fn hook_with_an_argument_picks_an_earlier_reply() {
+    let env = Env::new();
+    let transcript = env.write_transcript("s-1", env.root.path());
+    let input = json!({"session_id":"s-1","transcript_path":transcript,"cwd":env.root.path(),"command_args":"2"});
+    let mut cmd = env.jr();
+    cmd.args(["send", "--hook"]);
+    let out = env.run_with_stdin(cmd, &input.to_string());
+    assert!(out.status.success());
+    assert_eq!(only_finding(&env)["original"], "古い応答です。");
+}
+
+#[test]
+fn hook_failure_still_blocks_with_a_reason_and_leaves_nothing() {
+    let env = Env::new();
+    for input in ["not json", r#"{"session_id":"s-1"}"#] {
+        let mut cmd = env.jr();
+        cmd.args(["send", "--hook"]);
+        let out = env.run_with_stdin(cmd, input);
+        assert!(out.status.success());
+        let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(v["decision"], "block");
+        assert!(
+            v["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("ja-readability に送れなかった")
+        );
+    }
+    assert!(!env.path("data").exists());
+}
+
+#[test]
+fn hook_still_blocks_when_the_data_dir_cannot_be_decided() {
+    let env = Env::new();
+    let mut cmd = env.jr();
+    cmd.env_remove("HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .args(["send", "--hook"]);
+    let out = env.run_with_stdin(cmd, "{}");
+    assert!(out.status.success());
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["decision"], "block");
+}
+
+#[test]
+fn send_by_session_finds_the_transcript_under_the_claude_config_dir() {
+    let env = Env::new();
+    env.write_transcript("s-9", env.root.path());
+    let out = env
+        .jr()
+        .args(["send", "--session", "s-9"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).starts_with("ja-readability に送った("));
+    assert_eq!(only_finding(&env)["session"]["sessionId"], "s-9");
+}
+
+#[test]
+fn an_empty_session_argument_falls_back_to_the_environment() {
+    let env = Env::new();
+    env.write_transcript("s-7", env.root.path());
+    let out = env
+        .jr()
+        .env("CLAUDE_CODE_SESSION_ID", "s-7")
+        .args(["send", "--session", ""])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(only_finding(&env)["session"]["sessionId"], "s-7");
+}
+
+#[test]
+fn send_without_a_session_fails_and_orca_sessions_are_marked() {
+    let env = Env::new();
+    let out = env.jr().args(["send"]).output().unwrap();
+    assert!(!out.status.success());
+
+    let transcript = env.write_transcript("s-1", env.root.path());
+    let out = env
+        .jr()
+        .env("ORCA_AGENT_SESSION_ID", "orca_session_id:test")
+        .args(["send", "--transcript"])
+        .arg(&transcript)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(only_finding(&env)["source"], "orca");
+}
+
+/// プラグインの hooks.json が、`jr send --hook` を `UserPromptExpansion` で流す形になっている。
+#[test]
+fn the_plugin_wires_the_hook_to_jr() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin");
+    let hooks: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("hooks/hooks.json")).unwrap()).unwrap();
+    let entry = &hooks["hooks"]["UserPromptExpansion"][0];
+    assert_eq!(entry["matcher"], "^(.*:)?jr$");
+    assert_eq!(entry["hooks"][0]["type"], "command");
+    assert_eq!(entry["hooks"][0]["command"], "jr send --hook");
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".claude-plugin/plugin.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["name"], "ja-readability");
+    let skill = fs::read_to_string(root.join("skills/jr/SKILL.md")).unwrap();
+    assert!(skill.starts_with("---\nname: jr\n"));
+    assert!(skill.contains("disable-model-invocation: true"));
+}

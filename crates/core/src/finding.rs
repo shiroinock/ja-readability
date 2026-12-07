@@ -251,6 +251,7 @@ impl Findings {
         fs::create_dir_all(&dir).with_context(|| format!("{} を作れない", dir.display()))?;
         let mut next = self.count_on(date)? + 1;
         loop {
+            ensure!(next < 10_000, "1 日に 9999 件を超えた");
             let id = format!("{date}-{next:04}");
             let path = dir.join(format!("{id}.json"));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -258,7 +259,6 @@ impl Findings {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => next += 1,
                 Err(e) => return Err(e).with_context(|| format!("{} を作れない", path.display())),
             }
-            ensure!(next < 10_000, "1 日に 9999 件を超えた");
         }
     }
 
@@ -279,6 +279,13 @@ impl Findings {
             }
         }
         Ok(max)
+    }
+
+    /// 保存した指摘も含めて消す(送る途中で失敗したときの後始末)。
+    pub fn discard(&self, id: &str) {
+        if let Ok(path) = self.path_of(id) {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// 予約だけで中身が無いファイルを消す(保存に失敗したあとの後始末)。
@@ -448,6 +455,20 @@ mod tests {
         assert_eq!(store.reserve("2026-12-08").unwrap(), "2026-12-08-0001");
         store.release("2026-12-07-0002");
         assert_eq!(store.reserve("2026-12-07").unwrap(), "2026-12-07-0002");
+    }
+
+    #[test]
+    fn discard_removes_a_saved_finding_and_reserve_stops_at_9999() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Findings::new(&dirs(tmp.path()));
+        let id = store.reserve("2026-12-07").unwrap();
+        store.save(&sample(&id)).unwrap();
+        store.discard(&id);
+        assert!(store.load(&id).is_err());
+        let dir = tmp.path().join("data/findings/2026");
+        fs::write(dir.join("2026-12-07-9999.json"), "").unwrap();
+        assert!(store.reserve("2026-12-07").is_err());
+        assert!(!dir.join("2026-12-07-10000.json").exists());
     }
 
     #[test]

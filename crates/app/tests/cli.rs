@@ -182,6 +182,22 @@ fn hook_failure_still_blocks_with_a_reason_and_leaves_nothing() {
 }
 
 #[test]
+fn hook_still_blocks_when_the_data_dir_cannot_be_decided() {
+    let env = Env::new();
+    let mut cmd = env.jr();
+    cmd.env_remove("HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .args(["send", "--hook"]);
+    let out = env.run_with_stdin(cmd, "{}");
+    assert!(out.status.success());
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["decision"], "block");
+}
+
+#[test]
 fn send_by_session_finds_the_transcript_under_the_claude_config_dir() {
     let env = Env::new();
     env.write_transcript("s-9", env.root.path());

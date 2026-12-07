@@ -11,6 +11,6 @@ argument-hint: "[何個前の応答か]"
 この本文が使われるのは、hook が使えない環境だけ。`jr` が PATH に無ければ、次の行は失敗する。
 -->
 
-!`jr send --session ${CLAUDE_SESSION_ID} --args "$ARGUMENTS"`
+!`jr send --session "${CLAUDE_SESSION_ID}" --args "$ARGUMENTS"`
 
 上のコマンドの出力を、そのまま 1 行で伝えるだけにしてください。ほかには何も書かず、道具も使わないでください。

@@ -31,7 +31,8 @@ pub fn locate(config_dir: &Path, session_id: &str) -> Result<std::path::PathBuf>
         .map(|d| d.path().join(format!("{session_id}.jsonl")))
         .filter(|p| p.is_file())
         .collect();
-    found.sort();
+    // 同じ id が複数の project にあれば、いちばん新しく書かれたものを使う。
+    found.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).and_then(|m| m.modified()).ok()));
     found.into_iter().next().with_context(|| {
         format!(
             "セッション {session_id} の transcript が {} に無い",
@@ -236,7 +237,12 @@ fn user_kind(rec: &Value) -> UserKind {
         _ => return UserKind::Ignore,
     };
     let t = text.trim_start();
-    if t.is_empty() || t.starts_with("<local-command-") || is_jr_invocation(t) {
+    if t.starts_with("<local-command-") || is_jr_invocation(t) {
+        return UserKind::Ignore;
+    }
+    // 画像だけの発言(文字は空)も、ユーザーの発言としてターンを区切る。
+    let has_blocks = content.as_array().is_some_and(|b| !b.is_empty());
+    if t.is_empty() && !has_blocks {
         return UserKind::Ignore;
     }
     UserKind::Prompt
@@ -419,6 +425,27 @@ mod tests {
         assert!(nth_reply_from_end(&path, 3).is_err());
         assert!(nth_reply_from_end(&path, 0).is_err());
         assert!(nth_reply_from_end(&tmp.path().join("none.jsonl"), 1).is_err());
+    }
+
+    #[test]
+    fn an_image_only_prompt_starts_a_new_turn() {
+        let img = json!({"type":"user","uuid":"i","message":{"role":"user","content":[{"type":"image","source":{}}]}});
+        let r = replies(&[user("q"), text("a1", "A"), img, text("a2", "B")]);
+        let texts: Vec<_> = r.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["A", "B"]);
+    }
+
+    #[test]
+    fn locate_prefers_the_newest_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("projects/-a");
+        let new = tmp.path().join("projects/-b");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("s-1.jsonl"), "old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(new.join("s-1.jsonl"), "new").unwrap();
+        assert_eq!(locate(tmp.path(), "s-1").unwrap(), new.join("s-1.jsonl"));
     }
 
     #[test]

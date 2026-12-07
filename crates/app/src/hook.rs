@@ -28,6 +28,15 @@ pub fn run(dirs: &Dirs, input: &str, source: Source) -> String {
         Ok(msg) => msg,
         Err(e) => format!("ja-readability に送れなかった: {e:#}"),
     };
+    blocked_json(&reason)
+}
+
+/// 送れなかった理由を、展開を止める JSON にする。
+pub fn blocked(why: &str) -> String {
+    blocked_json(&format!("ja-readability に送れなかった: {why}"))
+}
+
+fn blocked_json(reason: &str) -> String {
     json!({ "decision": "block", "reason": reason }).to_string()
 }
 

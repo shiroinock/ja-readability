@@ -67,15 +67,21 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if matches!(&cli.command, Command::Send(a) if a.hook) {
+        // hook は、どの失敗でも展開を止める JSON を返す(失敗を通すと、モデルが呼ばれてトークンを使う)。
+        let mut input = String::new();
+        let read = std::io::stdin().read_to_string(&mut input);
+        let out = match (read, Dirs::from_env()) {
+            (Ok(_), Ok(dirs)) => hook::run(&dirs, &input, source_from_env()),
+            (Err(e), _) => hook::blocked(&format!("標準入力を読めない: {e}")),
+            (_, Err(e)) => hook::blocked(&format!("{e:#}")),
+        };
+        println!("{out}");
+        return Ok(());
+    }
     let dirs = Dirs::from_env()?;
     match cli.command {
-        Command::Send(args) if args.hook => {
-            let mut input = String::new();
-            std::io::stdin().read_to_string(&mut input)?;
-            // hook は、失敗してもモデルに渡さず止める(理由だけを見せる)。
-            println!("{}", hook::run(&dirs, &input, source_from_env()));
-            Ok(())
-        }
+        Command::Send(args) if args.hook => unreachable!("上で処理した"),
         Command::Send(args) => {
             let config = Config::load(&dirs)?;
             let req = request_from_args(&args)?;

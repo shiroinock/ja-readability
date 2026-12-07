@@ -17,7 +17,7 @@ pub fn name_of(cwd: &Path) -> String {
 fn repo_root(cwd: &Path) -> Option<PathBuf> {
     for dir in cwd.ancestors() {
         let dot_git = dir.join(".git");
-        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        let Ok(meta) = fs::metadata(&dot_git) else {
             continue;
         };
         if meta.is_dir() {

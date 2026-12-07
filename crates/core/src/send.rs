@@ -88,7 +88,7 @@ pub fn send(dirs: &Dirs, config: &Config, req: &SendRequest, now: DateTime<Local
         .save(&finding)
         .and_then(|()| Inbox::new(dirs).put(&Item::new(id.clone(), sent_at)));
     if let Err(e) = saved {
-        store.release(&id);
+        store.discard(&id);
         return Err(e);
     }
     Ok(Sent {
@@ -235,6 +235,19 @@ mod tests {
         assert!(Findings::new(&d).list().unwrap().is_empty());
         assert!(Inbox::new(&d).list().unwrap().is_empty());
         assert!(!d.transcripts().exists());
+    }
+
+    #[test]
+    fn an_unwritable_inbox_leaves_no_finding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dirs(tmp.path());
+        let path = tmp.path().join("s-1.jsonl");
+        write_transcript(&path, tmp.path());
+        // inbox の場所をファイルで塞ぐ。
+        fs::create_dir_all(&d.data).unwrap();
+        fs::write(d.inbox(), "").unwrap();
+        assert!(send(&d, &Config::default(), &request(path), Local::now()).is_err());
+        assert!(Findings::new(&d).list().unwrap().is_empty());
     }
 
     #[test]

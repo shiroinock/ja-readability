@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/core", "crates/app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# gpui と lievre-gpui は、画面を作る段(docs/design.md の段 3)で足す。
+[workspace.dependencies]
+ja-readability-core = { path = "crates/core" }
+
+[profile.release]
+debug = false

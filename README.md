@@ -1,0 +1,64 @@
+# ja-readability
+
+Claude の応答が読みづらかったとき、その応答を `/jr` ひとつで手元に送り、
+「ここで何がわからないか」をコメントして直し案をもらい、確定した指摘から
+Claude への日本語の書き方のルールを育てるための道具です。
+
+いまは**段 1**(指摘の保存・transcript の読み方・`jr send`・受け箱・プラグイン)までができています。
+コメントと直し案の画面(gpui)は、次の段で作ります。設計は [docs/design.md](docs/design.md)。
+
+## 使い方
+
+```sh
+# CLI を試す(Nix)
+nix run github:shiroinock/ja-readability -- --help
+```
+
+### Claude Code から送る(`/jr`)
+
+1. `jr` を `PATH` に置きます(`nix profile install github:shiroinock/ja-readability` など)。
+2. このリポジトリの `plugin/` を Claude Code のプラグインとして入れます
+   (開発中は `claude --plugin-dir ./plugin`)。
+3. 読みづらい応答のあとで `/jr` と打ちます。2 つ前の応答なら `/jr 2`。
+
+`UserPromptExpansion` の hook が `jr send --hook` を流して展開を止めるので、
+**モデルには何も渡らず、トークンを使いません**。画面に出るのは
+`ja-readability に送った(2026-12-07-0042)` の 1 行だけです。
+hook が使えない環境のために、スキル(`plugin/skills/jr/SKILL.md`)は
+`jr send --session …` を流す形の控えにもなっています(こちらは 1 ターン分のトークンを使います)。
+
+Orca のチャットの中身も Claude Code なので、同じ入口が使えます。
+
+### CLI
+
+```sh
+jr send --session <セッションの id> [--back 2]   # transcript を ~/.claude/projects/ から探して送る
+jr send --transcript <.jsonl> [--cwd <dir>]       # transcript のパスを直接渡す
+jr inbox                                           # 受け箱に置かれた物を出す
+```
+
+## データの置き場
+
+すべて XDG に置き、Nix の store には書きません。
+
+| 場所 | 中身 |
+|---|---|
+| `$XDG_DATA_HOME/ja-readability/findings/<年>/<id>.json` | 指摘 1 件 = 1 ファイル |
+| `$XDG_DATA_HOME/ja-readability/transcripts/<session_id>.jsonl` | 送ったときに写した会話(直し案を元の会話から作るため) |
+| `$XDG_DATA_HOME/ja-readability/inbox/<id>.json` | 受け箱(画面のアプリが開く物の知らせ) |
+| `$XDG_CONFIG_HOME/ja-readability/config.toml` | 設定(`[transcript] max_bytes` など) |
+
+**指摘・ルール・会話の写しには、手元のリポジトリの内容が入ります。このリポジトリには入れません**
+(`.gitignore` が `*.jsonl`・`findings/`・`rules.json` などを除いています)。
+`~/.claude/projects/` の transcript は読むだけで、書き換えません。
+
+## 開発
+
+```sh
+nix develop            # cargo・rustfmt・clippy が入る
+cargo test --workspace
+nix build              # checkPhase で cargo test --workspace も流れる
+nix flake check
+```
+
+試験は、`claude` を呼ばず、会話の例もすべて作り物です(ネットワークには出ません)。

@@ -1,0 +1,134 @@
+# 設計(要約)
+
+読みづらかった Claude の応答を画面に送り、コメントから直し案を作り、確定した指摘から
+Claude への書き方のルールを育てる仕組みの設計です。この文書は公開用に、例をすべて作り物
+(架空のリポジトリ `example-app`、架空の関数 `parseDate`)にしてあります。
+
+## 1. 全体の形
+
+```text
+Claude Code / Orca のチャット                    ja-readability
+┌─────────────────────────┐   /jr               ┌──────────────────────────────┐
+│ 読みづらい応答           │ ───────────────▶   │ jr send(CLI)                 │
+│ UserPromptExpansion hook │  session_id,        │  transcript を写す、受け箱に置く │
+└─────────────────────────┘  transcript_path     └──────────────┬───────────────┘
+                                                                ▼
+                                                 ┌──────────────────────────────┐
+                                                 │ jr(gpui + lievre の画面)       │
+                                                 │  範囲コメント・直し案・差分・確定 │
+                                                 └──────┬──────────────┬────────┘
+                       claude -p --resume … --fork-session │              │ 承認したときだけ書く
+                                                        ▼              ▼
+                                  元の会話を分岐した Claude     ~/.claude/ja-readability.md
+```
+
+- 画面は [lievre](https://github.com/shiroinock/lievre)(gpui)の上に作る。足りない部品は lievre に足す。
+- データは `$XDG_DATA_HOME/ja-readability/` に全体で 1 つ置く。リポジトリには入れない。
+- アプリが `~/.claude` に書くのは、`ja-readability.md` の全体と、`CLAUDE.md` の末尾の `@` の 1 行だけ。
+  差分を見せ、ユーザーが承認したときだけ書く。
+
+## 2. やり取りの流れ
+
+1. **送る**:`/jr`(2 つ前なら `/jr 2`)。状態は「下書き」。
+2. **範囲にコメントする**:本文の範囲を選び、「何がわからないか」を書く。
+3. **直し案を頼む**:元の会話を分岐した Claude が、本文・範囲・コメントを受けて直し案を返す。
+4. **差分を読む**:前の版と直し案の差分と、コメントごとの Claude の答えを見る。
+5. **また頼むか、確定する**:足りなければ 3 に戻る。確定すると、元の本文・版ごとのコメント・最後の直し案が 1 件の指摘になる。
+6. **ルールに取り込む**:確定した指摘から、ルールの案を作る。
+
+Claude が元の会話の中に事実を見つけられないときは、事実を作らずに `〔要確認:◯◯〕` と書き、理由を添える。
+
+## 3. 入口
+
+- コマンド `/jr` をスキルとして置き、`UserPromptExpansion` の hook(`jr send --hook`)で拾って展開を止める。
+  モデルには何も渡らないので、トークンを使わない。
+- hook の入力の `session_id`・`transcript_path`・`cwd`・`command_args` を読み、transcript の最後の応答を取る。
+  「応答」は、直前のユーザーの発言のあとで、最後の道具の結果より後に続く text ブロック
+  (作業の途中の独り言ではなく、読み手が最後に読む部分)。
+- 送るときに transcript を `transcripts/` に写す(元が `cleanupPeriodDays` で消えても分岐できるように。上限は既定 20 MB)。
+- 受け箱:`inbox/<id>.json` を一時ファイルから rename で置く。ソケットにしないので、アプリが起きていなくても送れて、送った物が消えない。
+- Claude Code の外(claude.ai のチャットなど)は、画面に本文を貼って作る。元の会話が無いので、直し案は会話を分岐せずに作る。
+
+## 4. 指摘の保存の形
+
+1 件 = 1 ファイル(`findings/<年>/<id>.json`)。同じフォルダの一時ファイルに書いて rename で置き換え、
+知らない項目は `flatten` で持って書き戻すときに消さない。
+
+```json
+{
+  "version": 1,
+  "id": "2026-12-07-0042",
+  "status": "confirmed",
+  "source": "claude-code",
+  "project": { "name": "example-app", "cwd": "/work/example-app", "branch": "main" },
+  "session": {
+    "sessionId": "…", "messageUuid": "…",
+    "transcript": "transcripts/<sessionId>.jsonl",
+    "claudeVersion": "2.0.0", "model": "claude-example"
+  },
+  "original": "それを直したので、上記の問題は解消されました。",
+  "rounds": [
+    { "n": 1, "text": "(元の本文)", "comments": [
+        { "id": "c1", "range": { "start": 0, "end": 12 },
+          "quote": { "exact": "それを直した", "prefix": "", "suffix": "ので" },
+          "body": "「それ」が何を指すのかわからない",
+          "createdAt": "2026-12-07T10:02:11+09:00" } ],
+      "generated": null },
+    { "n": 2, "text": "(直し案)", "comments": [],
+      "generated": { "at": "…", "backend": "claude-cli", "model": "…",
+        "answers": [{ "comment": "c1", "reply": "…", "status": "filled" }] } }
+  ],
+  "tags": ["指示語"],
+  "note": "対象の関数名を添えるだけで読める",
+  "confirmedAt": "…",
+  "appliedIn": []
+}
+```
+
+- 範囲は、その版の本文の UTF-8 のバイトの位置と、引用(`exact`・`prefix`・`suffix`)の両方で持つ。位置がずれたときは引用で引き直す。
+- `status` は `draft`・`generating`・`failed`・`confirmed`・`discarded`。
+- `answers[].status` は `filled`(元の会話から補った)・`unknown`(見つからず `〔要確認〕` にした)・`declined`。
+
+## 5. 直し案の作り方
+
+毎回、元の会話から分岐する。分岐した会話は保存しない。前の版とコメントは毎回プロンプトに入れる。
+
+```sh
+claude -p --resume <transcript の写し> --fork-session --no-session-persistence \
+  --output-format json --json-schema "$(cat rewrite.schema.json)" \
+  --tools "Read,Grep,Glob" --permission-mode dontAsk --max-turns 8 --model <モデル> "<プロンプト>"
+```
+
+`claude`(Claude Code の CLI)で次を確かめた(2.1.337)。
+
+- `-p --resume <id> --fork-session --no-session-persistence` は組める。元の transcript には何も足されず、新しい transcript も残らない。
+- 写した transcript のパスを `--resume` に渡して分岐できる(別の cwd からでもよい)。
+- `--append-system-prompt` は、分岐した先で効いた形跡が無い。指示はすべてユーザーのプロンプトに書く。
+
+## 6. ルール
+
+- 正本は構造化したデータ(`rules.json`)で、`~/.claude/ja-readability.md` はそこから毎回作り直す。
+  ルールは `instead`(代わりにどうするか)・`reason`(理由の一文)・`bad`・`good` を必須にする。
+- 取り込みの流れ:案を作る(LLM)→ 整える(まとめる・言い換える・ぶつかりを探す)→ 検査(機械と LLM)→ 画面で承認 → 書き出す。
+- 例の試験:良い例はどのルールにも引っかからず、悪い例は自分のルールに引っかかる。
+- 機械で判定できるものは検査器(Rust、textlint)、できないものは LLM の判定にする。
+- 書き出すときは差分を見せ、承認してからバックアップを残して置き換える。前に書いたものと違えば(手で直された)上書きしない。
+
+## 7. 作る順番
+
+| 段 | 中身 |
+|---|---|
+| 0 | 試し:`claude -p --resume … --fork-session` の組み合わせを確かめる(済) |
+| 1 | core:指摘の保存、transcript の読み方、`jr send`、受け箱。プラグイン(`/jr` と hook) |
+| 2 | lievre:本文の表示と範囲の選択・スレッドのカード・書いて送る欄 |
+| 3 | 画面:一覧・本文にコメント・直し案を頼む・確定(MVP) |
+| 4 | lievre:文章の差分・年表。画面:直し案の差分と年表 |
+| 5 | ルール:`rules.json`、手で整えたルールの書き出し |
+| 6 | 検査:検査器・textlint・例の試験の表 |
+| 7 | 取り込み:案を作る・整える段・LLM の判定 |
+| 8 | 統計と、API の差し替え(任意) |
+
+## 8. リポジトリの決まり
+
+- 公開のリポジトリなので、指摘・ルールの中身・会話の写し・非公開のリポジトリの名前と手元のパスは入れない。試験の例は作り物にする。
+- Nix:`flake.nix`・`flake.lock`・`package.nix`。ビルド中にネットワークへ出ず、設定・データ・キャッシュは XDG に置き、`claude` はユーザーの物を `PATH` から使う。

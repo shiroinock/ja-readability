@@ -10,6 +10,7 @@
 //!
 //! 「応答」は、直前のユーザーの発言のあとで、最後の道具の結果より後に続く assistant の
 //! text ブロックをつないだもの(作業の途中の独り言ではなく、読み手が最後に読む部分)。
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -92,6 +93,55 @@ pub fn nth_reply_from_end(path: &Path, back: usize) -> Result<Reply> {
         bail!("応答が {n} 個しか無く、{back} 個前は取れない");
     }
     Ok(replies.into_iter().nth(n - back).expect("範囲は確かめた"))
+}
+
+/// 対象の応答までの直近のターンから、ユーザーと assistant の文字だけを取る。
+/// 対象の応答自体は指摘に保存済みの本文を使う。
+pub(crate) fn turns_before(path: &Path, uuid: &str) -> Result<String> {
+    const TURNS: usize = 4;
+    const MAX_BYTES: usize = 16_000;
+    let mut turns = VecDeque::new();
+    let mut turn = String::new();
+    for line in BufReader::new(File::open(path)?).lines() {
+        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        if record.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || record.get("isMeta").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let role = match record.get("type").and_then(Value::as_str) {
+            Some("user") if matches!(user_kind(&record), UserKind::Prompt) => {
+                if !turn.is_empty() {
+                    turns.push_back(std::mem::take(&mut turn));
+                    if turns.len() == TURNS {
+                        turns.pop_front();
+                    }
+                }
+                "ユーザー"
+            }
+            Some("assistant") if !is_synthetic(&record) => {
+                if record.get("uuid").and_then(Value::as_str) == Some(uuid) {
+                    turns.push_back(turn);
+                    return Ok(turns.into_iter().collect());
+                }
+                "Claude"
+            }
+            _ => continue,
+        };
+        for text in text_blocks(&record) {
+            turn.push_str(role);
+            turn.push('\n');
+            turn.push_str(&text);
+            turn.push_str("\n\n");
+            if turn.len() > MAX_BYTES {
+                let start = turn.ceil_char_boundary(turn.len() - MAX_BYTES);
+                turn.drain(..start);
+            }
+        }
+    }
+    Ok(String::new())
 }
 
 fn replies_from_lines<I>(lines: I) -> Result<Vec<Reply>>

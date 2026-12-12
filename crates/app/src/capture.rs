@@ -12,12 +12,15 @@ use crate::strings;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// 作り物の指摘の一覧を PNG に書き出す。
+    /// 作り物の指摘の画面を PNG に書き出す。
     #[arg(long, value_name = "DIR")]
     pub capture: Option<PathBuf>,
     /// PNG の外観。省くと Paper を使う。
     #[arg(long, requires = "capture")]
     pub theme: Option<Theme>,
+    /// PNG に書き出す画面。省くと一覧を使う。
+    #[arg(long, requires = "capture")]
+    pub page: Option<Page>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -26,13 +29,24 @@ pub enum Theme {
     Ink,
 }
 
-pub fn run(dir: PathBuf, theme: Option<Theme>) -> Result<()> {
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Page {
+    Inbox,
+    Annotate,
+}
+
+pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let mode = match theme.unwrap_or(Theme::Paper) {
         Theme::Paper => Mode::Paper,
         Theme::Ink => Mode::Ink,
     };
-    let path = dir.join(format!("inbox-{}.png", mode.name()));
+    let page = page.unwrap_or(Page::Inbox);
+    let name = match page {
+        Page::Inbox => "inbox",
+        Page::Annotate => "annotate",
+    };
+    let path = dir.join(format!("{name}-{}.png", mode.name()));
     gpui_platform::application().run(move |cx: &mut App| {
         load_theme(cx, mode);
         let options = WindowOptions {
@@ -44,7 +58,12 @@ pub fn run(dir: PathBuf, theme: Option<Theme>) -> Result<()> {
             show: true,
             ..Default::default()
         };
-        let handle = cx.open_window(options, |_, cx| cx.new(FindingList::example));
+        let handle = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| match page {
+                Page::Inbox => FindingList::example(window, cx),
+                Page::Annotate => FindingList::example_annotation(window, cx),
+            })
+        });
         let handle = match handle.context(strings::OPEN_WINDOW) {
             Ok(handle) => handle,
             Err(error) => capture_error(error),

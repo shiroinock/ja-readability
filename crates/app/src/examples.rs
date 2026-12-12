@@ -119,6 +119,74 @@ pub fn findings() -> Vec<Finding> {
         .collect()
 }
 
+#[cfg(feature = "capture")]
+pub fn annotation() -> Finding {
+    use ja_readability_core::finding::{Answer, AnswerStatus, Generated};
+
+    let report = "# parseDate の修正\n\n日付の検査を追加しました。\n\n\
+        - 空の入力は検査で弾きます。\n\
+        - 正しくない日付はエラーとして返します。\n\n\
+        ```text\nparseDate(\"2026-02-30\") → InvalidDate\n```\n\n\
+        前の処理はそのままです。";
+    let mut finding = finding(
+        "2026-01-01-0042",
+        Status::Draft,
+        Source::ClaudeCode,
+        "example-app",
+        report,
+    );
+    finding.rounds[0].comments = [
+        (
+            "検査で弾きます",
+            "空の入力を渡すと、戻り値はどうなりますか？",
+        ),
+        ("正しくない日付", "入力の形式が違う場合も同じエラーですか？"),
+        (
+            "前の処理",
+            "変更前から引き継いだ処理の名前を書いてください。",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (exact, body))| {
+        let start = report.find(exact).unwrap();
+        let range = Range {
+            start,
+            end: start + exact.len(),
+        };
+        Comment {
+            id: format!("c{}", index + 1),
+            quote: crate::annotate::quote(report, &range).unwrap(),
+            range,
+            body: body.into(),
+            created_at: format!("2026-01-01T10:0{}:00+09:00", index + 1),
+            extra: Default::default(),
+        }
+    })
+    .collect();
+    finding.rounds.push(Round {
+        n: 2,
+        text: report.replace("検査で弾きます", "`EmptyInput` エラーとして返します"),
+        comments: Vec::new(),
+        generated: Some(Generated {
+            at: "2026-01-01T10:04:00+09:00".into(),
+            backend: "example".into(),
+            model: None,
+            fork: None,
+            answers: vec![Answer {
+                comment: "c1".into(),
+                status: AnswerStatus::Filled,
+                reply: "空の入力を渡したときの戻り値に `EmptyInput` を明記しました。".into(),
+            }],
+            unknowns: Vec::new(),
+            cost_usd: None,
+            extra: Default::default(),
+        }),
+        extra: Default::default(),
+    });
+    finding
+}
+
 #[cfg(test)]
 pub fn temporary_dirs(root: &std::path::Path) -> ja_readability_core::dirs::Dirs {
     ja_readability_core::dirs::Dirs {

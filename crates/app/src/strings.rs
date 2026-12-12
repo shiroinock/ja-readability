@@ -18,6 +18,27 @@ pub const INBOX_FAILED: &str = "受け箱を読み込めません";
 pub const FINDINGS_FAILED: &str = "指摘の一覧を読み込めません";
 pub const OPEN_WINDOW: &str = "指摘の一覧を開けません";
 pub const NO_RELOAD: &str = "読み込み前";
+pub const OPEN_FINDING_FAILED: &str = "指摘を開けません";
+pub const BACK_TO_LIST: &str = "一覧へ戻る";
+pub const COMMENTS: &str = "コメント";
+pub const COMMENT_BODY: &str = "コメントの本文";
+pub const COMMENT_PLACEHOLDER: &str = "わかりにくい点や、補ってほしいことを書く";
+pub const SEND_COMMENT: &str = "送る";
+pub const SAVE_COMMENT: &str = "保存する";
+pub const CANCEL: &str = "やめる";
+pub const EDIT: &str = "編集";
+pub const DELETE: &str = "消す";
+pub const CONFIRM_DELETE: &str = "コメントを消す";
+pub const DELETE_PROMPT: &str = "コメントを消しますか？";
+pub const SELECT_RANGE: &str = "本文の範囲を選ぶとコメントを書けます";
+pub const RANGE_MISSING: &str = "範囲が見つからない";
+pub const COMMENT_AUTHOR: &str = "あなた";
+pub const ANSWER_AUTHOR: &str = "Claude";
+pub const REQUEST_REWRITE: &str = "直し案を作る";
+pub const REWRITE_CONDITION: &str = "直し案の作成にはコメントが 1 つ以上必要です";
+pub const NO_SAVE_TIME: &str = "保存時刻 —";
+pub const SAVE_FAILED: &str = "コメントを保存できません";
+pub const COMMENT_NUMBER_FULL: &str = "コメントの連番を割り当てられません";
 #[cfg(feature = "capture")]
 pub const SAMPLE: &str = "受け箱 · 見本";
 
@@ -60,6 +81,18 @@ pub fn unreadable(count: usize) -> String {
     format!("読めない指摘 {count} 件")
 }
 
-pub fn open_finding(id: &str) -> String {
-    format!("#{id} を開く(まだ無い)")
+pub fn finding_id(id: &str) -> String {
+    format!("#{id}")
+}
+
+pub fn round(n: u32) -> String {
+    format!("版 {n}")
+}
+
+pub fn saved(at: &str) -> String {
+    format!("保存 {at}")
+}
+
+pub fn numbered_quote(number: usize, quote: &str) -> String {
+    format!("{number} · {quote}")
 }

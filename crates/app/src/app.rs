@@ -1,12 +1,14 @@
+mod annotate_view;
+
 use anyhow::{Context as _, Result};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Size, StatefulInteractiveElement, Styled, Task, Window,
-    WindowAppearance, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, Bounds, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, SharedString, Size, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, WindowAppearance, WindowBounds, WindowOptions, div, px, size,
 };
 use ja_readability_core::dirs::Dirs;
-use ja_readability_core::finding::Status;
+use ja_readability_core::finding::{Findings, Status};
 use lievre_gpui::core::theme::{Mode, Theme, ThemeSetting};
 use lievre_gpui::tokens::SCHEMES;
 use lievre_gpui::ui::button::{Badge, Button, Tone};
@@ -15,8 +17,9 @@ use lievre_gpui::ui::status_bar::{StatusBar, StatusItem};
 use lievre_gpui::ui::text::{Heading, HeadingSize, Text, TextSize};
 use lievre_gpui::ui::{ActiveTheme, LievreTheme, hsla, sans};
 
-use crate::model::{Filters, Model, Row, STATUSES, project_name};
+use crate::model::{Filters, Model, Row, STATUSES, absolute_time, project_name};
 use crate::{strings, watch};
+use annotate_view::{AnnotateView, BackToList};
 
 pub fn window_size() -> Size<Pixels> {
     size(px(1280.), px(820.))
@@ -32,11 +35,13 @@ fn dark(appearance: WindowAppearance) -> bool {
 pub fn load_theme(cx: &mut App, mode: Mode) {
     lievre_gpui::ui::load_fonts(cx);
     cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), mode)));
+    lievre_gpui::ui::composer::init(cx);
+    lievre_gpui::ui::prose_view::init(cx);
 }
 
 pub fn run(dirs: Dirs) -> Result<()> {
     // app.lock で窓を一つにするのは次の段。
-    let updates = watch::start(dirs)?;
+    let updates = watch::start(dirs.clone())?;
     gpui_platform::application().run(move |cx: &mut App| {
         let theme = ThemeSetting::System;
         load_theme(cx, theme.resolve(dark(cx.window_appearance())));
@@ -59,7 +64,17 @@ pub fn run(dirs: Dirs) -> Result<()> {
                             cx.refresh_windows();
                         })
                         .detach();
-                    cx.new(|cx| FindingList::watch(updates, cx))
+                    let view = cx.new(|cx| FindingList::watch(dirs, updates, window, cx));
+                    let weak = view.downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        weak.update(cx, |view, cx| {
+                            view.annotation.as_ref().is_none_or(|(annotation, _, _)| {
+                                annotation.update(cx, AnnotateView::flush_editor)
+                            })
+                        })
+                        .unwrap_or(true)
+                    });
+                    view
                 },
             )
             .context(strings::OPEN_WINDOW);
@@ -79,6 +94,7 @@ pub fn run(dirs: Dirs) -> Result<()> {
 }
 
 pub struct OpenFinding(pub String);
+pub struct RequestRewrite(pub String);
 
 #[derive(Default)]
 pub struct FindingList {
@@ -89,23 +105,63 @@ pub struct FindingList {
     message: Option<String>,
     inbox_failed: bool,
     findings_failed: bool,
+    dirs: Option<Dirs>,
+    annotation: Option<(Entity<AnnotateView>, Subscription, Subscription)>,
     _updates: Option<Task<()>>,
 }
 
 impl EventEmitter<OpenFinding> for FindingList {}
+impl EventEmitter<RequestRewrite> for FindingList {}
 
 impl FindingList {
-    fn attach(cx: &mut Context<Self>) {
+    fn attach(window: &Window, cx: &mut Context<Self>) {
         let this = cx.entity();
-        cx.subscribe(&this, |view, _, OpenFinding(id), cx| {
-            view.message = Some(strings::open_finding(id));
-            cx.notify();
+        cx.subscribe_in(&this, window, |view, _, OpenFinding(id), window, cx| {
+            view.open(id, window, cx);
         })
         .detach();
     }
 
-    fn watch(updates: async_channel::Receiver<watch::Update>, cx: &mut Context<Self>) -> Self {
-        Self::attach(cx);
+    fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.dirs.as_ref().map(Findings::new);
+        let finding = match &store {
+            Some(store) => store.load(id).ok(),
+            None => self.model.finding(id).cloned(),
+        };
+        let Some(finding) = finding else {
+            self.message = Some(strings::OPEN_FINDING_FAILED.into());
+            cx.notify();
+            return;
+        };
+        let saved_at = self.dirs.as_ref().and_then(|dirs| {
+            let path = dirs
+                .findings()
+                .join(id.get(..4)?)
+                .join(format!("{id}.json"));
+            let modified = path.metadata().ok()?.modified().ok()?;
+            Some(absolute_time(modified.into()))
+        });
+        let annotation = cx.new(|cx| AnnotateView::new(finding, store, saved_at, window, cx));
+        let back = cx.subscribe(&annotation, |view, annotation, _: &BackToList, cx| {
+            view.model.replace(annotation.read(cx).finding().clone());
+            view.annotation = None;
+            cx.notify();
+        });
+        let rewrite = cx.subscribe(&annotation, |_, _, RequestRewrite(id), cx| {
+            cx.emit(RequestRewrite(id.clone()));
+        });
+        self.annotation = Some((annotation, back, rewrite));
+        self.message = None;
+        cx.notify();
+    }
+
+    fn watch(
+        dirs: Dirs,
+        updates: async_channel::Receiver<watch::Update>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::attach(window, cx);
         let task = cx.spawn(async move |view, cx| {
             while let Ok(update) = updates.recv().await {
                 if view
@@ -133,6 +189,7 @@ impl FindingList {
             }
         });
         Self {
+            dirs: Some(dirs),
             inbox_state: strings::LOADING,
             _updates: Some(task),
             ..Self::default()
@@ -140,8 +197,8 @@ impl FindingList {
     }
 
     #[cfg(any(feature = "capture", test))]
-    pub fn example(cx: &mut Context<Self>) -> Self {
-        Self::attach(cx);
+    pub fn example(window: &Window, cx: &mut Context<Self>) -> Self {
+        Self::attach(window, cx);
         let findings = crate::examples::findings();
         let sent_times = findings
             .iter()
@@ -160,6 +217,25 @@ impl FindingList {
             inbox_state: strings::SAMPLE,
             ..Self::default()
         }
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn example_annotation(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::attach(window, cx);
+        let finding = crate::examples::annotation();
+        let id = finding.id.clone();
+        let mut view = Self {
+            model: Model::new(vec![finding], Default::default()),
+            last_loaded: Some("2026-01-01 10:08:00".into()),
+            inbox_state: strings::SAMPLE,
+            ..Self::default()
+        };
+        view.open(&id, window, cx);
+        if let Some((annotation, _, _)) = &view.annotation {
+            // 見本は範囲の印と、次の版で返った答えが並ぶ版を開く。
+            annotation.update(cx, |view, cx| view.switch_round(0, window, cx));
+        }
+        view
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -313,6 +389,9 @@ fn finding_row(row: Row<'_>, cx: &Context<FindingList>) -> impl IntoElement {
 
 impl Render for FindingList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((annotation, _, _)) = &self.annotation {
+            return annotation.clone().into_any_element();
+        }
         let palette = *cx.palette();
         let rows: Vec<_> = self
             .model
@@ -423,6 +502,7 @@ impl Render for FindingList {
                     ),
             )
             .child(status)
+            .into_any_element()
     }
 }
 
@@ -433,7 +513,7 @@ mod tests {
     #[gpui::test]
     fn list_draws_eight_finding_rows(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
-        let (view, cx) = cx.add_window_view(|_, cx| FindingList::example(cx));
+        let (view, cx) = cx.add_window_view(|window, cx| FindingList::example(window, cx));
         cx.simulate_resize(window_size());
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -460,10 +540,8 @@ mod tests {
         assert_eq!(container.bottom() - px(1.), rows[7].bottom());
         cx.simulate_click(rows[0].center(), gpui::Modifiers::none());
         cx.read(|cx| {
-            assert_eq!(
-                view.read(cx).message.as_deref(),
-                Some(strings::open_finding("2026-01-01-0008").as_str())
-            )
+            let (annotation, _, _) = view.read(cx).annotation.as_ref().unwrap();
+            assert_eq!(annotation.read(cx).finding().id, "2026-01-01-0008");
         });
     }
 }

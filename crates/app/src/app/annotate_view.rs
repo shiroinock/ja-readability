@@ -134,6 +134,16 @@ impl AnnotateView {
         cx.notify();
     }
 
+    pub(super) fn comment_draft_discarded(
+        &mut self,
+        finding: Finding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor = None;
+        self.apply_rewrite(finding, true, window, cx);
+    }
+
     pub(super) fn show_rewrite(&mut self, started: Instant, cx: &mut Context<Self>) {
         self.rewrite_started = Some(started);
         self.confirm_rewrite_owner = None;

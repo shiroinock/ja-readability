@@ -92,6 +92,9 @@ pub const CONFIRM_SAVE_FAILED: &str = "指摘の状態を保存できません";
 pub const CONFIRM_CHANGED: &str = "指摘の状態か最後の版が変わりました。指摘を開き直してください";
 pub const CONFIRM_COMMENT_DRAFT: &str =
     "書きかけのコメントがあります。送るか捨ててから確定してください";
+pub const DISCARD_FINDING_WITH_COMMENT_DRAFT: &str =
+    "書きかけのコメントがあります。送るか捨ててから指摘を破棄してください";
+pub const DISCARD_SAVED_COMMENT_DRAFT: &str = "コメントの下書きを破棄する";
 pub const CONFIRM_TAGS_FAILED: &str = "タグの設定を読み込めません";
 pub const CONFIRM_TAGS_HINT: &str =
     "タグを追加するには設定ファイルの [tags] extra に書いてください";

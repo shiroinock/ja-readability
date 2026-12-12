@@ -250,16 +250,32 @@ impl FindingList {
             _ => Ok(Vec::new()),
         };
         let page = cx.new(|cx| ConfirmView::new(finding, store, extra, window, cx));
-        let events = cx.subscribe(&page, |view, page, event: &ConfirmEvent, cx| {
-            if let ConfirmEvent::Saved = event {
-                let finding = page.read(cx).finding().clone();
-                view.locally_saved.insert(finding.id.clone());
-                view.model.replace(finding);
-                view.annotation = None;
-            }
-            view.confirmation = None;
-            cx.notify();
-        });
+        let events = cx.subscribe_in(
+            &page,
+            window,
+            |view, page, event: &ConfirmEvent, window, cx| {
+                if matches!(
+                    event,
+                    ConfirmEvent::Saved | ConfirmEvent::CommentDraftDiscarded
+                ) {
+                    let finding = page.read(cx).finding().clone();
+                    view.locally_saved.insert(finding.id.clone());
+                    view.model.replace(finding.clone());
+                    if matches!(event, ConfirmEvent::CommentDraftDiscarded) {
+                        if let Some((annotation, _, _)) = &view.annotation {
+                            annotation.update(cx, |view, cx| {
+                                view.comment_draft_discarded(finding, window, cx)
+                            });
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    view.annotation = None;
+                }
+                view.confirmation = None;
+                cx.notify();
+            },
+        );
         self.confirmation = Some((page, events));
         self.message = None;
         cx.notify();

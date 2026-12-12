@@ -120,6 +120,10 @@ impl DraftComment {
         finding.extra.contains_key(DRAFT)
     }
 
+    pub fn same_saved_draft(left: &Finding, right: &Finding) -> bool {
+        left.extra.get(DRAFT) == right.extra.get(DRAFT)
+    }
+
     pub fn stored(finding: &Finding) -> Option<Self> {
         serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()
     }

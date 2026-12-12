@@ -21,25 +21,45 @@ pub fn can_discard(finding: &Finding) -> bool {
     matches!(finding.status, Status::Draft | Status::Failed)
 }
 
+fn read_previewed(store: &Findings, previewed: &Finding) -> Result<Finding> {
+    let current = store.load(&previewed.id)?;
+    ensure!(
+        current.rounds.last().map(|r| (r.n, &r.text))
+            == previewed.rounds.last().map(|r| (r.n, &r.text)),
+        strings::CONFIRM_CHANGED
+    );
+    Ok(current)
+}
+
 pub fn read_for_decision(
     store: &Findings,
     previewed: &Finding,
     decision: &Decision<'_>,
 ) -> Result<Finding> {
-    let current = store.load(&previewed.id)?;
+    let current = read_previewed(store, previewed)?;
     ensure!(
         !DraftComment::exists(&current),
         strings::CONFIRM_COMMENT_DRAFT
     );
     let allowed = match decision {
-        Decision::Confirm { .. } => {
-            can_confirm(&current)
-                && current.rounds.last().map(|r| (r.n, &r.text))
-                    == previewed.rounds.last().map(|r| (r.n, &r.text))
-        }
+        Decision::Confirm { .. } => can_confirm(&current),
         Decision::Discard => can_discard(&current),
     };
     ensure!(allowed, strings::CONFIRM_CHANGED);
+    Ok(current)
+}
+
+pub fn discard_comment_draft(store: &Findings, previewed: &Finding) -> Result<Finding> {
+    let mut current = read_previewed(store, previewed)?;
+    ensure!(
+        can_discard(&current)
+            && current.status == previewed.status
+            && DraftComment::exists(previewed)
+            && DraftComment::same_saved_draft(&current, previewed),
+        strings::CONFIRM_CHANGED
+    );
+    DraftComment::clear(&mut current);
+    store.save(&current)?;
     Ok(current)
 }
 
@@ -233,17 +253,41 @@ mod tests {
         let mut current = previewed.clone();
         current.rounds.last_mut().unwrap().text = "parseDate の新しい戻り値です。".into();
         store.save(&current).unwrap();
-        assert!(
-            commit(
-                &store,
-                &previewed,
-                Decision::Confirm {
-                    tags: &[],
-                    note: ""
-                },
-                Local::now()
-            )
-            .is_err()
+        for decision in [
+            Decision::Confirm {
+                tags: &[],
+                note: "",
+            },
+            Decision::Discard,
+        ] {
+            assert_eq!(
+                commit(&store, &previewed, decision, Local::now())
+                    .unwrap_err()
+                    .to_string(),
+                strings::CONFIRM_CHANGED,
+            );
+        }
+        assert_eq!(store.load(&previewed.id).unwrap(), current);
+    }
+
+    #[test]
+    fn discarding_a_saved_draft_preserves_a_draft_that_was_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Findings::new(&temporary_dirs(temp.path()));
+        let mut previewed = annotation();
+        previewed
+            .extra
+            .insert("draftComment".into(), "古い形式".into());
+        let mut current = previewed.clone();
+        current
+            .extra
+            .insert("draftComment".into(), "別の下書き".into());
+        store.save(&current).unwrap();
+        assert_eq!(
+            discard_comment_draft(&store, &previewed)
+                .unwrap_err()
+                .to_string(),
+            strings::CONFIRM_CHANGED,
         );
         assert_eq!(store.load(&previewed.id).unwrap(), current);
     }

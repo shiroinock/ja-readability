@@ -9,7 +9,10 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::dirs::Dirs;
 
@@ -25,6 +28,7 @@ pub struct Command {
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
     env: Env,
+    stdin: Option<Vec<u8>>,
 }
 
 impl Command {
@@ -35,6 +39,7 @@ impl Command {
             args: Vec::new(),
             cwd: None,
             env: Env::default(),
+            stdin: None,
         }
     }
 
@@ -57,6 +62,63 @@ impl Command {
     pub fn env(mut self, env: Env) -> Self {
         self.env = env;
         self
+    }
+
+    pub fn stdin(mut self, bytes: Vec<u8>) -> Self {
+        self.stdin = Some(bytes);
+        self
+    }
+}
+
+/// 直し案の依頼 1 件に使う取っ手。取り消した取っ手は再利用しない。
+#[derive(Clone, Debug, Default)]
+pub struct CancelHandle(Arc<Mutex<CancelState>>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: bool,
+    group: Option<Pid>,
+}
+
+impl CancelHandle {
+    /// 実行中のグループに SIGTERM を送り、猶予のあと SIGKILL を送る。
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.cancelled = true;
+        if let Some(group) = state.group.take() {
+            stop_group(group);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+
+    /// 依頼を持つ側で保持し、破棄したときにも子を止める。
+    pub fn guard(&self) -> CancelGuard {
+        CancelGuard(self.clone())
+    }
+}
+
+#[must_use]
+pub struct CancelGuard(CancelHandle);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum RunError {
+    Cancelled,
+    Timeout,
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for RunError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
     }
 }
 
@@ -143,25 +205,35 @@ impl Runner {
         Ok(())
     }
 
-    pub fn run_output_timeout(
+    pub(crate) fn run_output_timeout(
         &self,
         command: &Command,
         timeout: Duration,
-    ) -> std::io::Result<Output> {
+        cancel: &CancelHandle,
+    ) -> Result<Output, RunError> {
         self.check_program(&command.program)?;
         // ファイルで受け取り、パイプの空きを待たずに終了と時間切れを調べる。
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
-        let mut child = std::process::Command::new(&command.program)
+        let stdin = if let Some(bytes) = &command.stdin {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(bytes)?;
+            file.rewind()?;
+            Stdio::from(file)
+        } else {
+            Stdio::null()
+        };
+        let mut process = std::process::Command::new(&command.program);
+        process
             .args(&command.args)
             .current_dir(command.cwd.as_deref().unwrap_or(&self.data))
             .env_clear()
             .envs(self.environment_from(std::env::vars_os(), &command.env))
             .process_group(0)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .spawn()?;
+            .stderr(stderr.try_clone()?);
+        let mut child = ChildGuard::spawn(&mut process, cancel)?;
         let started = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -172,12 +244,10 @@ impl Runner {
                     );
                 }
                 Ok(None) => {
-                    kill_group(&mut child);
                     self.log(&command.label, None);
-                    return Err(std::io::ErrorKind::TimedOut.into());
+                    return Err(RunError::Timeout);
                 }
                 Err(error) => {
-                    kill_group(&mut child);
                     self.log(&command.label, None);
                     return Err(error);
                 }
@@ -230,11 +300,66 @@ impl Runner {
     }
 }
 
-fn kill_group(child: &mut Child) {
-    use rustix::process::{Pid, Signal, kill_process_group};
+struct ChildGuard<'a> {
+    child: Child,
+    cancel: &'a CancelHandle,
+    reaped: bool,
+}
 
-    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
-    let _ = child.wait();
+impl<'a> ChildGuard<'a> {
+    fn spawn(
+        process: &mut std::process::Command,
+        cancel: &'a CancelHandle,
+    ) -> Result<Self, RunError> {
+        let mut state = cancel.0.lock().unwrap();
+        if state.cancelled {
+            return Err(RunError::Cancelled);
+        }
+        if state.group.is_some() {
+            return Err(std::io::Error::other("同じ取っ手で子プロセスを実行中").into());
+        }
+        let child = process.spawn()?;
+        state.group = Some(Pid::from_child(&child));
+        Ok(Self {
+            child,
+            cancel,
+            reaped: false,
+        })
+    }
+
+    fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, RunError> {
+        // 終了の回収とグループ番号の解除を一緒に行い、再利用された番号へ送らない。
+        let mut state = self.cancel.0.lock().unwrap();
+        if state.cancelled {
+            return Err(RunError::Cancelled);
+        }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+            state.group = None;
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard<'_> {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let mut state = self.cancel.0.lock().unwrap();
+        if let Some(group) = state.group.take() {
+            stop_group(group);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn stop_group(group: Pid) {
+    if kill_process_group(group, Signal::TERM).is_ok() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = kill_process_group(group, Signal::KILL);
 }
 
 /// `forbidden` の各要素には正規化済みの絶対パスを渡す。

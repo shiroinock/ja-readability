@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::finding::{Answer, Comment};
+use crate::proc::CancelHandle;
 
 pub const DEFAULT_REWRITE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -19,6 +20,7 @@ pub struct RewriteRequest {
     pub transcript: Option<PathBuf>,
     pub model: Option<String>,
     pub timeout: Duration,
+    pub cancel: CancelHandle,
     /// 会話を分岐できないときにも伝える、元の応答の本文。
     pub original: String,
 }
@@ -40,6 +42,8 @@ pub struct RewriteResult {
     pub cost_usd: Option<f64>,
     pub model: Option<String>,
     pub warnings: Vec<String>,
+    /// CLI が元の会話から分岐したときに限り true。
+    pub forked: bool,
 }
 
 pub trait Backend {
@@ -55,6 +59,7 @@ pub enum BackendError {
         stderr_tail: String,
     },
     Timeout,
+    Cancelled,
     NoStructuredOutput,
     Usage {
         retry_at: Option<String>,
@@ -76,6 +81,7 @@ impl std::fmt::Display for BackendError {
                 Ok(())
             }
             Self::Timeout => f.write_str("直し案の作成が時間切れになった"),
+            Self::Cancelled => f.write_str("直し案の作成を取り消した"),
             Self::NoStructuredOutput => f.write_str("直し案の構造化出力を読めない"),
             Self::Usage { retry_at } => {
                 f.write_str("Claude の使用量が上限に達した")?;

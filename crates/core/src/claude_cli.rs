@@ -1,7 +1,6 @@
 //! Claude Code の CLI を使って直し案を作る。
 
 use std::ffi::OsStr;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -10,7 +9,7 @@ use serde::Deserialize;
 use crate::backend::{Backend, BackendError, RewriteRequest, RewriteResult};
 use crate::dirs::Dirs;
 use crate::finding::Answer;
-use crate::proc::{Command, Env, Runner, redact};
+use crate::proc::{Command, Env, RunError, Runner, redact};
 use crate::prompt::Prompt;
 use crate::transcript;
 
@@ -43,7 +42,7 @@ impl ClaudeCli {
         fallback: Option<&str>,
         timeout: Duration,
     ) -> Result<RewriteResult, BackendError> {
-        let prompt = Prompt::build(req, fallback);
+        let mut prompt = Prompt::build(req, fallback);
         let cwd = req
             .cwd
             .as_deref()
@@ -74,16 +73,14 @@ impl ClaudeCli {
         if let Some(model) = &req.model {
             command = command.arg("--model").arg(model);
         }
-        let command = command.arg(&prompt.text);
+        let command = command.stdin(std::mem::take(&mut prompt.text).into_bytes());
         let output = self
             .runner
-            .run_output_timeout(&command, timeout)
-            .map_err(|error| {
-                if error.kind() == ErrorKind::TimedOut {
-                    BackendError::Timeout
-                } else {
-                    BackendError::Io(error)
-                }
+            .run_output_timeout(&command, timeout, &req.cancel)
+            .map_err(|error| match error {
+                RunError::Cancelled => BackendError::Cancelled,
+                RunError::Timeout => BackendError::Timeout,
+                RunError::Io(error) => BackendError::Io(error),
             })?;
 
         let reply = serde_json::from_slice::<CliReply>(&output.stdout).ok();
@@ -102,12 +99,12 @@ impl ClaudeCli {
         let Some(reply) = reply else {
             return Err(BackendError::NoStructuredOutput);
         };
-        let structured = reply
-            .structured_output
-            .ok_or(BackendError::NoStructuredOutput)?;
         if reply.is_error {
             return Err(failed());
         }
+        let structured = reply
+            .structured_output
+            .ok_or(BackendError::NoStructuredOutput)?;
         let structured: Structured =
             serde_json::from_value(structured).map_err(|_| BackendError::NoStructuredOutput)?;
         let mut text = structured.text;
@@ -140,6 +137,7 @@ impl ClaudeCli {
             cost_usd: reply.total_cost_usd,
             model,
             warnings,
+            forked: resume.is_some(),
         })
     }
 
@@ -148,24 +146,23 @@ impl ClaudeCli {
         req: &RewriteRequest,
         timeout: Duration,
     ) -> Result<RewriteResult, BackendError> {
+        if req.cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
         let started = Instant::now();
-        let path = req.transcript.clone().or_else(|| {
-            let session = req.session.as_deref()?;
-            let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| {
-                    let home = PathBuf::from(std::env::var_os("HOME")?);
-                    home.is_absolute().then(|| home.join(".claude"))
-                })?;
-            transcript::locate(&config, session).ok()
-        });
-        let history = match (path, req.message_uuid.as_deref()) {
-            (Some(path), Some(uuid)) if !uuid.is_empty() => {
-                transcript::turns_before(&path, uuid).unwrap_or_default()
-            }
-            _ => String::new(),
-        };
+        let history = req
+            .message_uuid
+            .as_deref()
+            .filter(|uuid| !uuid.is_empty())
+            .and_then(|uuid| {
+                available_copy(req)
+                    .and_then(|path| transcript::turns_before(path, uuid).ok())
+                    .or_else(|| {
+                        let path = locate_session(req.session.as_deref()?)?;
+                        transcript::turns_before(&path, uuid).ok()
+                    })
+            })
+            .unwrap_or_default();
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(BackendError::Timeout);
@@ -176,9 +173,10 @@ impl ClaudeCli {
 
 impl Backend for ClaudeCli {
     fn rewrite(&self, req: &RewriteRequest) -> Result<RewriteResult, BackendError> {
-        let resume = req
-            .transcript
-            .as_deref()
+        if req.cancel.is_cancelled() {
+            return Err(BackendError::Cancelled);
+        }
+        let resume = available_copy(req)
             .map(Path::as_os_str)
             .or_else(|| req.session.as_deref().map(OsStr::new));
         let Some(resume) = resume else {
@@ -193,6 +191,21 @@ impl Backend for ClaudeCli {
             result => result,
         }
     }
+}
+
+fn available_copy(req: &RewriteRequest) -> Option<&Path> {
+    req.transcript.as_deref().filter(|path| path.is_file())
+}
+
+fn locate_session(session: &str) -> Option<PathBuf> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            home.is_absolute().then(|| home.join(".claude"))
+        })?;
+    transcript::locate(&config, session).ok()
 }
 
 #[derive(Deserialize)]
@@ -211,20 +224,24 @@ struct CliReply {
 
 impl CliReply {
     fn usage_error(&self) -> Option<BackendError> {
+        if !self.is_error {
+            return None;
+        }
         let result = self.result.as_deref()?;
         let folded = result.to_ascii_lowercase();
-        if !self.is_error
-            || !folded
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|word| word == "limit")
+        let reset = folded.find("resets ").and_then(|index| {
+            let time = result[index + "resets ".len()..].lines().next()?.trim();
+            time.bytes()
+                .any(|byte| byte.is_ascii_digit())
+                .then_some(time)
+        });
+        if !(folded.contains("usage limit")
+            || folded.contains("rate limit")
+            || (folded.contains("hit your limit") && reset.is_some()))
         {
             return None;
         }
-        let retry_at = self.retry_at.as_deref().or_else(|| {
-            let index = folded.find("resets ")? + "resets ".len();
-            let time = result[index..].lines().next()?.trim();
-            (!time.is_empty()).then_some(time)
-        });
+        let retry_at = self.retry_at.as_deref().or(reset);
         Some(BackendError::Usage {
             retry_at: retry_at.map(redact),
         })

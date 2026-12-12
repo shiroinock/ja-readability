@@ -115,7 +115,7 @@ pub struct Generated {
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub fork: Option<Value>,
     #[serde(default)]
     pub answers: Vec<Answer>,

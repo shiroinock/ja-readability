@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::backend::{Backend, DEFAULT_REWRITE_TIMEOUT, PreviousRound, RewriteRequest};
 use crate::dirs::Dirs;
 use crate::finding::{AnswerStatus, Extra, Finding, Generated, Round, Status};
-use crate::proc::redact;
+use crate::proc::{CancelHandle, redact};
 
 const REWRITE_ERROR: &str = "rewriteError";
 
@@ -19,6 +19,7 @@ pub struct RewriteContext<'a> {
     pub rules: Option<String>,
     pub model: Option<String>,
     pub timeout: Duration,
+    pub cancel: CancelHandle,
 }
 
 impl<'a> RewriteContext<'a> {
@@ -28,6 +29,7 @@ impl<'a> RewriteContext<'a> {
             rules: None,
             model: None,
             timeout: DEFAULT_REWRITE_TIMEOUT,
+            cancel: CancelHandle::default(),
         }
     }
 }
@@ -67,6 +69,7 @@ pub fn request_rewrite(
             .map(|path| cx.dirs.resolve(path)),
         model: cx.model,
         timeout: cx.timeout,
+        cancel: cx.cancel,
         original: finding.original.clone(),
     };
     let result = backend.rewrite(&request)?;
@@ -86,6 +89,9 @@ pub fn request_rewrite(
     let mut updated = finding.clone();
     updated.status = Status::Draft;
     updated.extra.remove(REWRITE_ERROR);
+    let fork = session
+        .filter(|_| result.forked)
+        .map(|session| json!({ "from": session.session_id, "persisted": false }));
     updated.rounds.push(Round {
         n,
         text: result.text,
@@ -94,7 +100,7 @@ pub fn request_rewrite(
             at: chrono::Local::now().to_rfc3339(),
             backend: "claude-cli".into(),
             model: result.model,
-            fork: session.map(|session| json!({ "from": session.session_id, "persisted": false })),
+            fork,
             answers: result.answers,
             unknowns,
             cost_usd: result.cost_usd,

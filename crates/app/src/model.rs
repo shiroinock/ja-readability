@@ -9,11 +9,12 @@ use ja_readability_core::finding::{Finding, Findings, Status};
 
 use crate::strings;
 
-pub const STATUSES: [Status; 4] = [
+pub const STATUSES: [Status; 5] = [
     Status::Draft,
     Status::Generating,
     Status::Failed,
     Status::Confirmed,
+    Status::Discarded,
 ];
 
 pub type SentTimes = BTreeMap<String, String>;
@@ -88,7 +89,11 @@ impl Model {
                 let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
                     continue;
                 };
-                if !is_finding_id(id) || year_name != id[..4] {
+                // id の形でない名前(Finder の複製や `._` の付随ファイル)は core も飛ばす。
+                if !is_finding_id(id) {
+                    continue;
+                }
+                if year_name != id[..4] {
                     use_list = false;
                     invalid += 1;
                     continue;
@@ -234,7 +239,8 @@ mod tests {
         let model = Model::new(crate::examples::findings(), SentTimes::new());
         let counts = model.counts();
         assert_eq!(counts.total, 8);
-        assert_eq!(counts.statuses, [2, 2, 2, 2]);
+        assert_eq!(counts.statuses, [2, 2, 2, 2, 0]);
+        assert_eq!(counts.statuses.iter().sum::<usize>(), counts.total);
         assert_eq!(counts.projects["example-app"], 6);
         assert_eq!(counts.tags["指示語"], 3);
         let filters = Filters {

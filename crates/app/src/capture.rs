@@ -18,20 +18,12 @@ pub struct Args {
     /// PNG の外観。省くと Paper を使う。
     #[arg(long, requires = "capture")]
     pub theme: Option<Theme>,
-    /// PNG に書き出す画面。
-    #[arg(long, requires = "capture")]
-    page: Option<Page>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Theme {
     Paper,
     Ink,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Page {
-    Inbox,
 }
 
 pub fn run(dir: PathBuf, theme: Option<Theme>) -> Result<()> {

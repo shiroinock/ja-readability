@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "required": ["text", "answers", "changes"],
+  "additionalProperties": false,
+  "properties": {
+    "text": { "type": "string" },
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["comment", "status", "reply"],
+        "additionalProperties": false,
+        "properties": {
+          "comment": { "type": "string" },
+          "status": { "enum": ["filled", "unknown", "declined"], "type": "string" },
+          "reply": { "type": "string" }
+        }
+      }
+    },
+    "changes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["summary"],
+        "additionalProperties": false,
+        "properties": {
+          "summary": { "type": "string" }
+        }
+      }
+    }
+  }
+}

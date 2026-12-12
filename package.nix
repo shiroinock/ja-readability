@@ -14,6 +14,7 @@ rustPlatform.buildRustPackage {
       ./Cargo.lock
       ./crates
       ./plugin
+      ./schemas
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;

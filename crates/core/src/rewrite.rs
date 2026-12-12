@@ -1,0 +1,120 @@
+//! 指摘から直し案を頼み、新しい版として反映する。
+
+use std::fmt::Display;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+
+use crate::backend::{Backend, DEFAULT_REWRITE_TIMEOUT, PreviousRound, RewriteRequest};
+use crate::dirs::Dirs;
+use crate::finding::{AnswerStatus, Extra, Finding, Generated, Round, Status};
+use crate::proc::redact;
+
+const REWRITE_ERROR: &str = "rewriteError";
+
+pub struct RewriteContext<'a> {
+    pub dirs: &'a Dirs,
+    pub rules: Option<String>,
+    pub model: Option<String>,
+    pub timeout: Duration,
+}
+
+impl<'a> RewriteContext<'a> {
+    pub fn new(dirs: &'a Dirs) -> Self {
+        Self {
+            dirs,
+            rules: None,
+            model: None,
+            timeout: DEFAULT_REWRITE_TIMEOUT,
+        }
+    }
+}
+
+/// 入力の指摘を保ち、成功時に編集できる下書きを返す。保存は呼び出し側で行う。
+pub fn request_rewrite(
+    finding: &Finding,
+    backend: &dyn Backend,
+    cx: RewriteContext<'_>,
+) -> Result<Finding> {
+    let (last, previous) = finding.rounds.split_last().context("指摘に版が無い")?;
+    ensure!(!last.comments.is_empty(), "直し案を頼むにはコメントが要る");
+    let n = last.n.checked_add(1).context("版の番号が上限に達した")?;
+    let session = finding.session.as_ref();
+    let request = RewriteRequest {
+        text: last.text.clone(),
+        message_uuid: session.map(|session| session.message_uuid.clone()),
+        comments: last.comments.clone(),
+        previous_rounds: previous
+            .iter()
+            .zip(finding.rounds.iter().skip(1))
+            .map(|(round, next)| PreviousRound {
+                n: round.n,
+                text: round.text.clone(),
+                comments: round.comments.clone(),
+                answers: next
+                    .generated
+                    .as_ref()
+                    .map_or_else(Vec::new, |generated| generated.answers.clone()),
+            })
+            .collect(),
+        rules: cx.rules,
+        session: session.map(|session| session.session_id.clone()),
+        cwd: finding.project.cwd.as_deref().map(PathBuf::from),
+        transcript: session
+            .and_then(|session| session.transcript.as_deref())
+            .map(|path| cx.dirs.resolve(path)),
+        model: cx.model,
+        timeout: cx.timeout,
+        original: finding.original.clone(),
+    };
+    let result = backend.rewrite(&request)?;
+    let mut extra = Extra::new();
+    if !result.changes.is_empty() {
+        extra.insert("changes".into(), json!(result.changes));
+    }
+    if !result.warnings.is_empty() {
+        extra.insert("warnings".into(), json!(result.warnings));
+    }
+    let unknowns = result
+        .answers
+        .iter()
+        .filter(|answer| answer.status == AnswerStatus::Unknown)
+        .map(|answer| answer.comment.clone())
+        .collect();
+    let mut updated = finding.clone();
+    updated.status = Status::Draft;
+    updated.extra.remove(REWRITE_ERROR);
+    updated.rounds.push(Round {
+        n,
+        text: result.text,
+        comments: Vec::new(),
+        generated: Some(Generated {
+            at: chrono::Local::now().to_rfc3339(),
+            backend: "claude-cli".into(),
+            model: result.model,
+            fork: session.map(|session| json!({ "from": session.session_id, "persisted": false })),
+            answers: result.answers,
+            unknowns,
+            cost_usd: result.cost_usd,
+            extra,
+        }),
+        extra: Extra::new(),
+    });
+    Ok(updated)
+}
+
+/// コメントと版を保ったまま失敗の状態を返す。`Findings::save` で保存できる。
+pub fn mark_failed(finding: &Finding, error: &dyn Display) -> Finding {
+    let mut updated = finding.clone();
+    updated.status = Status::Failed;
+    updated.extra.insert(
+        REWRITE_ERROR.into(),
+        json!({
+            "at": chrono::Local::now().to_rfc3339(),
+            "message": redact(&error.to_string()),
+        }),
+    );
+    updated
+}

@@ -6,13 +6,20 @@
 //! - `transcript`: Claude Code の transcript の読み方
 //! - `inbox`: 受け箱
 //! - `send`: 応答を指摘として保存し、受け箱に置く(`jr send` の本体)
+//! - `rewrite`: 指摘のコメントから直し案を頼み、新しい版にする
+//! - `backend`・`claude_cli`: 直し案の入出力と Claude Code の呼び出し
 
+pub mod backend;
+pub mod claude_cli;
 pub mod config;
 pub mod dirs;
 pub mod finding;
 pub mod inbox;
+pub mod proc;
 pub mod project;
+pub mod rewrite;
 pub mod send;
 pub mod transcript;
 
 pub(crate) mod fsutil;
+mod prompt;

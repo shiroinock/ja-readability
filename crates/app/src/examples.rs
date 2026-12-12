@@ -119,7 +119,7 @@ pub fn findings() -> Vec<Finding> {
         .collect()
 }
 
-#[cfg(feature = "capture")]
+#[cfg(any(feature = "capture", test))]
 pub fn annotation() -> Finding {
     use ja_readability_core::finding::{Answer, AnswerStatus, Generated};
 
@@ -185,6 +185,35 @@ pub fn annotation() -> Finding {
         extra: Default::default(),
     });
     finding
+}
+
+#[cfg(feature = "capture")]
+pub fn rewrite(failed: bool) -> Finding {
+    use ja_readability_core::backend::BackendError;
+    use ja_readability_core::rewrite::mark_failed;
+
+    let mut finding = annotation();
+    let previous = finding.rounds[0].comments[1..].to_vec();
+    let latest = finding.rounds.last_mut().unwrap();
+    for (index, mut comment) in previous.into_iter().enumerate() {
+        let start = latest.text.find(&comment.quote.exact).unwrap();
+        comment.id = format!("c{}", index + 4);
+        comment.range = Range {
+            start,
+            end: start + comment.quote.exact.len(),
+        };
+        comment.quote = crate::annotate::quote(&latest.text, &comment.range).unwrap();
+        comment.created_at = format!("2026-01-01T10:0{}:00+09:00", index + 5);
+        latest.comments.push(comment);
+    }
+    if failed {
+        let mut failed = mark_failed(&finding, &BackendError::Timeout);
+        failed.extra.get_mut("rewriteError").unwrap()["at"] = "2026-01-01T10:12:00+09:00".into();
+        failed
+    } else {
+        finding.status = Status::Generating;
+        finding
+    }
 }
 
 #[cfg(test)]

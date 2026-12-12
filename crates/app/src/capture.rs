@@ -33,6 +33,8 @@ pub enum Theme {
 pub enum Page {
     Inbox,
     Annotate,
+    Rewriting,
+    Failed,
 }
 
 pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()> {
@@ -45,6 +47,8 @@ pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()>
     let name = match page {
         Page::Inbox => "inbox",
         Page::Annotate => "annotate",
+        Page::Rewriting => "rewriting",
+        Page::Failed => "failed",
     };
     let path = dir.join(format!("{name}-{}.png", mode.name()));
     gpui_platform::application().run(move |cx: &mut App| {
@@ -62,6 +66,8 @@ pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()>
             cx.new(|cx| match page {
                 Page::Inbox => FindingList::example(window, cx),
                 Page::Annotate => FindingList::example_annotation(window, cx),
+                Page::Rewriting => FindingList::example_rewrite(false, window, cx),
+                Page::Failed => FindingList::example_rewrite(true, window, cx),
             })
         });
         let handle = match handle.context(strings::OPEN_WINDOW) {

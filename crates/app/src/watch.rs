@@ -32,6 +32,9 @@ pub fn start(dirs: Dirs) -> std::io::Result<Receiver<Update>> {
 }
 
 fn watch(dirs: Dirs, updates: Sender<Update>) {
+    if let Err(error) = Model::recover_interrupted_rewrites(&dirs) {
+        eprintln!("jr: {error:#}");
+    }
     let path = dirs.inbox();
     let (events, incoming) = mpsc::channel();
     let mut watcher = subscribe(&path, events).ok();

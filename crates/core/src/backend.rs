@@ -46,7 +46,7 @@ pub struct RewriteResult {
     pub forked: bool,
 }
 
-pub trait Backend {
+pub trait Backend: Send + Sync {
     fn rewrite(&self, req: &RewriteRequest) -> Result<RewriteResult, BackendError>;
 
     // ルールを取り込む段で judge と propose_rules を足す。

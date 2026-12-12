@@ -66,7 +66,14 @@ pub fn resolve(text: &str, range: &Range, quote: &Quote) -> Option<std::ops::Ran
 }
 
 pub fn can_comment(finding: &Finding, round: usize) -> bool {
-    finding.status == Status::Draft && finding.rounds.len().checked_sub(1) == Some(round)
+    comments_open(finding) && finding.rounds.len().checked_sub(1) == Some(round)
+}
+
+fn comments_open(finding: &Finding) -> bool {
+    matches!(
+        finding.status,
+        Status::Draft | Status::Generating | Status::Failed
+    )
 }
 
 pub fn can_edit(finding: &Finding, round: usize, id: &str) -> bool {
@@ -109,17 +116,68 @@ pub struct DraftComment {
 }
 
 impl DraftComment {
+    pub fn stored(finding: &Finding) -> Option<Self> {
+        serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()
+    }
+
     pub fn restore(finding: &Finding, index: usize) -> Option<Self> {
-        let draft: Self = serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()?;
+        let draft = Self::stored(finding)?;
         let round = finding.rounds.get(index)?;
-        if !can_comment(finding, index) || draft.round != round.n {
+        if !comments_open(finding) || draft.round != round.n {
             return None;
         }
         if let Some(id) = &draft.comment_id {
-            can_edit(finding, index, id).then_some(draft)
+            round
+                .comments
+                .iter()
+                .any(|comment| &comment.id == id)
+                .then_some(draft)
         } else {
             quote(&round.text, &draft.range).map(|_| draft)
         }
+    }
+
+    pub fn move_to_latest(&mut self, finding: &Finding) {
+        let Some(target) = finding.rounds.last() else {
+            return;
+        };
+        if self.comment_id.is_some() || self.round == target.n {
+            return;
+        }
+        let relocated = finding
+            .rounds
+            .iter()
+            .find(|round| round.n == self.round)
+            .and_then(|source| quote(&source.text, &self.range))
+            .and_then(|quote| {
+                let range = resolve(&target.text, &self.range, &quote)?;
+                let prefix_matches =
+                    !quote.prefix.is_empty() && target.text[..range.start].ends_with(&quote.prefix);
+                let suffix_matches =
+                    !quote.suffix.is_empty() && target.text[range.end..].starts_with(&quote.suffix);
+                (prefix_matches || suffix_matches).then_some(range)
+            });
+        if let Some(range) = relocated {
+            self.round = target.n;
+            self.range = Range {
+                start: range.start,
+                end: range.end,
+            };
+        }
+    }
+
+    pub fn relocate_saved(finding: &mut Finding) -> Result<()> {
+        if let Some(draft) = Self::relocated(finding) {
+            draft.save(finding)?;
+        }
+        Ok(())
+    }
+
+    pub fn relocated(finding: &Finding) -> Option<Self> {
+        let mut draft = Self::stored(finding)?;
+        let from = draft.round;
+        draft.move_to_latest(finding);
+        (draft.round != from).then_some(draft)
     }
 
     pub fn save(&self, finding: &mut Finding) -> Result<()> {
@@ -202,6 +260,44 @@ mod tests {
     }
 
     #[test]
+    fn a_new_draft_moves_only_when_the_quote_has_matching_context() {
+        let mut finding = crate::examples::finding(
+            "2026-01-01-0001",
+            Status::Draft,
+            Source::Chat,
+            "example-app",
+            "入力の日付を検査する",
+        );
+        let start = "入力の".len();
+        let draft = DraftComment {
+            range: Range {
+                start,
+                end: start + "日付".len(),
+            },
+            body: "入力例を補う".into(),
+            round: 1,
+            comment_id: None,
+        };
+        draft.save(&mut finding).unwrap();
+        let mut latest = finding.rounds[0].clone();
+        latest.n = 2;
+        latest.text = "出力の日付を表示する".into();
+        finding.rounds.push(latest);
+        DraftComment::relocate_saved(&mut finding).unwrap();
+        assert_eq!(DraftComment::stored(&finding), Some(draft.clone()));
+
+        finding.rounds[1].text = "出力の日付を検査する".into();
+        DraftComment::relocate_saved(&mut finding).unwrap();
+        let moved = DraftComment::restore(&finding, 1).unwrap();
+        assert_eq!(moved.round, 2);
+        assert_eq!(moved.body, draft.body);
+        assert_eq!(
+            &finding.rounds[1].text[moved.range.start..moved.range.end],
+            "日付"
+        );
+    }
+
+    #[test]
     fn drafts_round_trip_and_only_the_latest_draft_round_is_editable() {
         let mut finding = crate::examples::finding(
             "2026-01-01-0001",
@@ -258,7 +354,9 @@ mod tests {
         assert_eq!(next_comment_id(&mut finding).unwrap(), "c8");
         assert_eq!(next_comment_id(&mut finding).unwrap(), "c9");
         finding.status = Status::Generating;
-        assert!(!can_comment(&finding, 1));
+        assert!(can_comment(&finding, 1));
+        finding.status = Status::Failed;
+        assert!(can_comment(&finding, 1));
         DraftComment::clear(&mut finding);
         assert!(!finding.extra.contains_key(DRAFT));
     }

@@ -37,7 +37,44 @@ pub const ANSWER_AUTHOR: &str = "Claude";
 pub const REQUEST_REWRITE: &str = "直し案を作る";
 pub const REWRITE_CONDITION: &str = "直し案の作成にはコメントが 1 つ以上必要です";
 pub const PAST_ROUND_READ_ONLY: &str = "過去の版にはコメントできません";
-pub const REWRITE_REQUESTED: &str = "直し案の依頼を受けた(まだ作れない)";
+pub const REWRITING: &str = "直し案を作っています…";
+pub const STOP_REWRITE: &str = "中止";
+pub const RESET_REWRITE: &str = "下書きに戻す";
+pub const FORCE_RESET_REWRITE: &str = "強制的に下書きに戻す";
+pub const CONFIRM_RESET_REWRITE: &str =
+    "別のアプリが作成中の可能性があります。下書きに戻しますか？";
+pub const DISCARD_COMMENT_DRAFT: &str = "下書きを捨てる";
+pub const OPEN_COMMENT_DRAFT: &str = "下書きの版を開く";
+pub const OPEN_LATEST_ROUND: &str = "最新の版を開く";
+pub const RESOLVE_OTHER_DRAFT: &str = "先に書きかけのコメントを確認してください";
+pub const RETRY_REWRITE: &str = "もう一度";
+pub const REWRITE_FAILED: &str = "直し案を作れませんでした";
+pub const REWRITE_SAVE_FAILED: &str = "直し案の作成状態を保存できません";
+pub const REWRITE_INTERRUPTED: &str = "アプリを閉じたため中断した";
+pub const REWRITE_SOURCE_CHANGED: &str = "作成中に依頼した版の本文が変わりました";
+pub const COMMENT_CHANGED: &str = "直し案を頼んだあとに変わったコメント";
+pub const COMMENTS_CHANGED: &str = "直し案を頼んだあとに変わったコメントがあります";
+pub const NO_CONVERSATION: &str = "元の会話を分岐せずに作ったため、情報を補えないことがあります";
+
+pub fn rewrite_elapsed(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+pub fn rewrite_failed_at(at: &str) -> String {
+    format!("停止 {at}")
+}
+
+pub fn comments_deleted_after_request(count: usize) -> String {
+    format!("依頼後に削除されたコメント {count} 件")
+}
+
+pub fn comment_draft_in_round(n: u32) -> String {
+    format!("版 {n} に下書きがあります。元の版で編集を続けるか、下書きを捨ててください")
+}
+
+pub fn comment_draft_range_missing(n: u32) -> String {
+    format!("下書きは版 {n} にあります。最新の版で範囲を選び直すか、下書きを捨ててください")
+}
 pub const BACK_WITHOUT_SAVING: &str = "もう一度「一覧へ戻る」を押すと保存せずに戻ります";
 pub const CLOSE_WITHOUT_SAVING: &str = "もう一度窓を閉じると保存せずに終了します";
 pub const NO_SAVE_TIME: &str = "保存時刻 —";

@@ -2989,6 +2989,7 @@ dependencies = [
  "ja-readability-core",
  "lievre-gpui",
  "notify",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -67,6 +67,12 @@ impl ClaudeCli {
             "Read,Grep,Glob",
             "--permission-mode",
             "dontAsk",
+            // Claude Code 2.1.346 で確認。元のプロジェクトで起動しても、
+            // user だけを読むと project・local の UserPromptSubmit と SessionStart は動かない。
+            // 写しからの分岐と会話なしの作成に同じ設定を使う。user の hook は動く。
+            // --bare は OAuth の認証も飛ばすので使わない。
+            "--setting-sources",
+            "user",
             "--max-turns",
             "8",
         ]);

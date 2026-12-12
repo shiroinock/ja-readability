@@ -124,19 +124,20 @@ fn passes_the_transcript_and_flags_in_order_and_falls_back_to_data_cwd() {
         json!(["comment", "status", "reply"])
     );
     assert_eq!(
-        &args[9..17],
+        &args[9..],
         [
             "--tools",
             "Read,Grep,Glob",
             "--permission-mode",
             "dontAsk",
+            "--setting-sources",
+            "user",
             "--max-turns",
             "8",
             "--model",
             "example-model",
         ]
     );
-    assert_eq!(args.len(), 17);
     let prompt = fixture.read("prompt");
     assert!(prompt.contains("<target uuid=\"example-reply\">"));
     assert!(prompt.contains("⟦c1⟧この関数⟦/c1⟧"));
@@ -363,6 +364,10 @@ fn fallback_includes_the_original_and_only_turns_before_the_target() {
     assert_eq!(fixture.read("calls"), "run\nrun\n");
     let args = fixture.args();
     assert_eq!(&args[..2], ["-p", "--no-session-persistence"]);
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--setting-sources", "user"])
+    );
     assert!(
         !args
             .iter()

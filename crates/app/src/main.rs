@@ -1,4 +1,5 @@
 //! `jr`: 読みづらい応答を送り、指摘として溜める。
+mod annotate;
 mod app;
 #[cfg(feature = "capture")]
 mod capture;
@@ -80,7 +81,7 @@ fn run(cli: Cli) -> Result<()> {
     let Some(command) = cli.command else {
         #[cfg(feature = "capture")]
         if let Some(dir) = cli.capture.capture {
-            return capture::run(dir, cli.capture.theme);
+            return capture::run(dir, cli.capture.theme, cli.capture.page);
         }
         return app::run(Dirs::from_env()?);
     };

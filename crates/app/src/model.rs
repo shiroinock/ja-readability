@@ -53,6 +53,20 @@ pub struct Row<'a> {
 }
 
 impl Model {
+    pub fn finding(&self, id: &str) -> Option<&Finding> {
+        self.findings.iter().find(|finding| finding.id == id)
+    }
+
+    pub fn replace(&mut self, replacement: Finding) {
+        if let Some(finding) = self
+            .findings
+            .iter_mut()
+            .find(|finding| finding.id == replacement.id)
+        {
+            *finding = replacement;
+        }
+    }
+
     pub fn new(mut findings: Vec<Finding>, sent_times: SentTimes) -> Self {
         // id は日付と日ごとの連番。受け箱に項目が残っていない場合も順序は変わらない。
         findings.sort_by(|a, b| b.id.cmp(&a.id));

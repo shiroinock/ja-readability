@@ -64,8 +64,8 @@ nix flake check
 
 試験は、`claude` を呼ばず、会話の例もすべて作り物です(ネットワークには出ません)。
 
-画面の見た目を PNG に書き出す `--capture` は、作り物の指摘だけで一覧を描きます(通常のビルドには含みません)。gpui の画像の書き出しが対応しているのは今のところ macOS だけなので、Linux では動きません。
+画面の見た目を PNG に書き出す `--capture` は、作り物の指摘で一覧または指摘画面を描きます(通常のビルドには含みません)。gpui の画像の書き出しが対応しているのは今のところ macOS だけなので、Linux では動きません。
 
 ```sh
-cargo run --features capture -- --capture <フォルダ> [--theme paper|ink]
+cargo run --features capture -- --capture <フォルダ> [--page inbox|annotate] [--theme paper|ink]
 ```

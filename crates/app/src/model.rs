@@ -302,6 +302,29 @@ mod tests {
     }
 
     #[test]
+    fn names_that_are_not_ids_are_skipped_without_counting_as_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = temporary_dirs(temp.path());
+        let store = Findings::new(&dirs);
+        let id = "2026-01-01-0001";
+        store
+            .save(&finding(
+                id,
+                Status::Draft,
+                Source::ClaudeCode,
+                "example-app",
+                "parseDate を追加しました。",
+            ))
+            .unwrap();
+        let year = dirs.findings().join("2026");
+        fs::write(year.join("2026-01-01-0001 2.json"), b"{").unwrap();
+        fs::write(year.join("._2026-01-01-0001.json"), b"\0").unwrap();
+        let model = Model::load(&dirs, SentTimes::new()).unwrap();
+        assert_eq!(model.unreadable, 0);
+        assert_eq!(model.counts().total, 1);
+    }
+
+    #[test]
     fn empty_store_and_empty_filter_results_have_different_messages() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = temporary_dirs(temp.path());

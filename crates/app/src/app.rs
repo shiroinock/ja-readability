@@ -1,0 +1,469 @@
+use anyhow::{Context as _, Result};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    App, AppContext, Bounds, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, SharedString, Size, StatefulInteractiveElement, Styled, Task, Window,
+    WindowAppearance, WindowBounds, WindowOptions, div, px, size,
+};
+use ja_readability_core::dirs::Dirs;
+use ja_readability_core::finding::Status;
+use lievre_gpui::core::theme::{Mode, Theme, ThemeSetting};
+use lievre_gpui::tokens::SCHEMES;
+use lievre_gpui::ui::button::{Badge, Button, Tone};
+use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
+use lievre_gpui::ui::status_bar::{StatusBar, StatusItem};
+use lievre_gpui::ui::text::{Heading, HeadingSize, Text, TextSize};
+use lievre_gpui::ui::{ActiveTheme, LievreTheme, hsla, sans};
+
+use crate::model::{Filters, Model, Row, STATUSES, project_name};
+use crate::{strings, watch};
+
+pub fn window_size() -> Size<Pixels> {
+    size(px(1280.), px(820.))
+}
+
+fn dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+pub fn load_theme(cx: &mut App, mode: Mode) {
+    lievre_gpui::ui::load_fonts(cx);
+    cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), mode)));
+}
+
+pub fn run(dirs: Dirs) -> Result<()> {
+    // app.lock で窓を一つにするのは次の段。
+    let updates = watch::start(dirs)?;
+    gpui_platform::application().run(move |cx: &mut App| {
+        let theme = ThemeSetting::System;
+        load_theme(cx, theme.resolve(dark(cx.window_appearance())));
+        let bounds = Bounds::centered(None, window_size(), cx);
+        let result = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some(strings::TITLE.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    window
+                        .observe_window_appearance(move |window, cx| {
+                            cx.global_mut::<LievreTheme>().0.mode =
+                                theme.resolve(dark(window.appearance()));
+                            cx.refresh_windows();
+                        })
+                        .detach();
+                    cx.new(|cx| FindingList::watch(updates, cx))
+                },
+            )
+            .context(strings::OPEN_WINDOW);
+        if let Err(error) = result {
+            eprintln!("jr: {error:#}");
+            std::process::exit(1);
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+    Ok(())
+}
+
+pub struct OpenFinding(pub String);
+
+#[derive(Default)]
+pub struct FindingList {
+    model: Model,
+    filters: Filters,
+    last_loaded: Option<String>,
+    inbox_state: &'static str,
+    message: Option<String>,
+    inbox_failed: bool,
+    findings_failed: bool,
+    _updates: Option<Task<()>>,
+}
+
+impl EventEmitter<OpenFinding> for FindingList {}
+
+impl FindingList {
+    fn attach(cx: &mut Context<Self>) {
+        let this = cx.entity();
+        cx.subscribe(&this, |view, _, OpenFinding(id), cx| {
+            view.message = Some(strings::open_finding(id));
+            cx.notify();
+        })
+        .detach();
+    }
+
+    fn watch(updates: async_channel::Receiver<watch::Update>, cx: &mut Context<Self>) -> Self {
+        Self::attach(cx);
+        let task = cx.spawn(async move |view, cx| {
+            while let Ok(update) = updates.recv().await {
+                if view
+                    .update(cx, |view, cx| {
+                        view.inbox_state = if update.polling {
+                            strings::POLLING
+                        } else {
+                            strings::WATCHING
+                        };
+                        view.inbox_failed = update.inbox_failed;
+                        view.findings_failed = update.model.is_err();
+                        if let Ok(model) = update.model {
+                            view.model = model;
+                            view.last_loaded = Some(update.loaded_at);
+                        }
+                        if update.received {
+                            view.message = Some(strings::RECEIVED.into());
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            inbox_state: strings::LOADING,
+            _updates: Some(task),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(feature = "capture", test))]
+    pub fn example(cx: &mut Context<Self>) -> Self {
+        Self::attach(cx);
+        let findings = crate::examples::findings();
+        let sent_times = findings
+            .iter()
+            .enumerate()
+            .map(|(index, finding)| {
+                (
+                    finding.id.clone(),
+                    format!("2026-01-01T10:{index:02}:00+09:00"),
+                )
+            })
+            .collect();
+        Self {
+            model: Model::new(findings, sent_times),
+            last_loaded: Some("2026-01-01 10:08:00".into()),
+            #[cfg(feature = "capture")]
+            inbox_state: strings::SAMPLE,
+            ..Self::default()
+        }
+    }
+
+    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let counts = self.model.counts();
+        let palette = *cx.palette();
+        div()
+            .id("facets")
+            .w(px(236.))
+            .h_full()
+            .flex_none()
+            .overflow_y_scroll()
+            .bg(hsla(palette.surface))
+            .border_r_1()
+            .border_color(hsla(palette.border))
+            .py_2()
+            .child(facet(
+                strings::STATUS,
+                counts.total,
+                self.filters.status.as_ref(),
+                STATUSES
+                    .into_iter()
+                    .zip(counts.statuses)
+                    .map(|(status, count)| (status, strings::status(status).into(), count)),
+                |filters, value| filters.status = value,
+                cx,
+            ))
+            .child(facet(
+                strings::PROJECT,
+                counts.total,
+                self.filters.project.as_ref(),
+                counts
+                    .projects
+                    .into_iter()
+                    .map(|(name, count)| (name.to_owned(), project_name(name).into(), count)),
+                |filters, value| filters.project = value,
+                cx,
+            ))
+            .child(facet(
+                strings::TAGS,
+                counts.total,
+                self.filters.tag.as_ref(),
+                counts
+                    .tags
+                    .into_iter()
+                    .map(|(tag, count)| (tag.to_owned(), tag.to_owned(), count)),
+                |filters, value| filters.tag = value,
+                cx,
+            ))
+    }
+}
+
+fn facet<T: Clone + PartialEq + 'static>(
+    heading: &'static str,
+    total: usize,
+    selected: Option<&T>,
+    entries: impl Iterator<Item = (T, String, usize)>,
+    select: fn(&mut Filters, Option<T>),
+    cx: &Context<FindingList>,
+) -> impl IntoElement {
+    // 汎用の List に広げるかは lievre の側。
+    let mut rows: Vec<FileListRow> = vec![
+        FileListGroup::new(heading).into(),
+        FileListItem::new(strings::ALL)
+            .progress(total.to_string())
+            .into(),
+    ];
+    let mut values = vec![None];
+    for (value, label, count) in entries {
+        values.push(Some(value));
+        rows.push(FileListItem::new(label).progress(count.to_string()).into());
+    }
+    let index = values.iter().position(|value| value.as_ref() == selected);
+    let height = rows.len() as f32 * cx.theme().density.control_height;
+    let view = cx.weak_entity();
+    div()
+        .flex_none()
+        .h(px(height))
+        .child(
+            FileList::new(heading, rows, index).on_select(move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    select(&mut view.filters, values[index].clone());
+                    cx.notify();
+                });
+            }),
+        )
+}
+
+fn finding_row(row: Row<'_>, cx: &Context<FindingList>) -> impl IntoElement {
+    let id = row.id.to_owned();
+    let selector = format!("finding-{id}");
+    let palette = *cx.palette();
+    let tone = match row.status {
+        Status::Draft | Status::Discarded => Tone::Neutral,
+        Status::Generating => Tone::Info,
+        Status::Failed => Tone::Danger,
+        Status::Confirmed => Tone::Success,
+    };
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(|| selector)
+        .role(gpui::Role::Button)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(2.))
+        .px_4()
+        .py_1()
+        .border_b_1()
+        .border_color(hsla(palette.border))
+        .bg(hsla(palette.surface_raised))
+        .hover(move |style| style.bg(hsla(palette.surface)))
+        .cursor_pointer()
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenFinding(id.clone()))))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Badge::new(row.source))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(row.project.to_owned()),
+                )
+                .child(Text::new(row.date).size(TextSize::Small).muted())
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_none()
+                        .child(Badge::new(strings::status(row.status)).tone(tone)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .line_clamp(2)
+                .child(row.excerpt),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(Text::new(row.comments).size(TextSize::Small).muted())
+                .child(Text::new(row.rounds).size(TextSize::Small).muted()),
+        )
+}
+
+impl Render for FindingList {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *cx.palette();
+        let rows: Vec<_> = self
+            .model
+            .rows(&self.filters)
+            .map(|row| finding_row(row, cx))
+            .collect();
+        let mut status = StatusBar::new("status")
+            .start(StatusItem::text(strings::count(
+                rows.len(),
+                self.model.len(),
+            )))
+            .start(StatusItem::text(self.inbox_state))
+            .end(StatusItem::text(self.last_loaded.as_deref().map_or_else(
+                || strings::NO_RELOAD.into(),
+                strings::reloaded,
+            )));
+        if self.model.unreadable > 0 {
+            status = status.start(StatusItem::badge(
+                strings::unreadable(self.model.unreadable),
+                Tone::Danger,
+            ));
+        }
+        if self.inbox_failed {
+            status = status.start(StatusItem::badge(strings::INBOX_FAILED, Tone::Danger));
+        }
+        if self.findings_failed {
+            status = status.start(StatusItem::badge(strings::FINDINGS_FAILED, Tone::Danger));
+        }
+        if let Some(message) = &self.message {
+            status = status.start(StatusItem::text(message.clone()));
+        }
+        let empty = match (self.last_loaded.is_some(), self.findings_failed) {
+            (_, true) => strings::FINDINGS_FAILED,
+            (false, false) => strings::LOADING,
+            (true, false) => self.model.empty_message(),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font(sans(400))
+            .text_color(hsla(palette.text))
+            .bg(hsla(palette.bg))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.sidebar(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .justify_between()
+                                    .items_center()
+                                    .h(px(62.))
+                                    .px_6()
+                                    .child(
+                                        Heading::new(strings::TITLE)
+                                            .level(1)
+                                            .size(HeadingSize::Title),
+                                    )
+                                    .when(self.filters.active(), |header| {
+                                        header.child(Button::new("reset", strings::RESET).on_click(
+                                            cx.listener(|view, _, _, cx| {
+                                                view.filters = Filters::default();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("findings")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .px_6()
+                                    .pb_4()
+                                    .when(rows.is_empty(), |list| {
+                                        list.child(div().py_5().child(Text::new(empty).muted()))
+                                    })
+                                    .when(!rows.is_empty(), |list| {
+                                        list.child(
+                                            div()
+                                                .id("finding-rows")
+                                                .debug_selector(|| "finding-rows".into())
+                                                .flex()
+                                                .flex_col()
+                                                .flex_none()
+                                                .border_1()
+                                                .border_color(hsla(palette.border))
+                                                .rounded_md()
+                                                .overflow_hidden()
+                                                .children(rows),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .child(status)
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn list_draws_eight_finding_rows(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+        let (view, cx) = cx.add_window_view(|_, cx| FindingList::example(cx));
+        cx.simulate_resize(window_size());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let selectors = [
+            "finding-2026-01-01-0008",
+            "finding-2026-01-01-0007",
+            "finding-2026-01-01-0006",
+            "finding-2026-01-01-0005",
+            "finding-2026-01-01-0004",
+            "finding-2026-01-01-0003",
+            "finding-2026-01-01-0002",
+            "finding-2026-01-01-0001",
+        ];
+        let rows: Vec<_> = selectors
+            .into_iter()
+            .map(|selector| cx.debug_bounds(selector).unwrap())
+            .collect();
+        let container = cx.debug_bounds("finding-rows").unwrap();
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].bottom() == pair[1].top())
+        );
+        assert_eq!(container.top() + px(1.), rows[0].top());
+        assert_eq!(container.bottom() - px(1.), rows[7].bottom());
+        cx.simulate_click(rows[0].center(), gpui::Modifiers::none());
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).message.as_deref(),
+                Some(strings::open_finding("2026-01-01-0008").as_str())
+            )
+        });
+    }
+}

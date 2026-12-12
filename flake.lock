@@ -18,6 +18,27 @@
         "type": "github"
       }
     },
+    "lievre": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796934681,
+        "narHash": "sha256-qa2ZJ9TluZOCeWvxw8ebweqOeiP5w877aVKyXbTKNKM=",
+        "owner": "shiroinock",
+        "repo": "lievre",
+        "rev": "92fa117929b14ee9da2357f33fc9d9738302d5b5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "shiroinock",
+        "repo": "lievre",
+        "rev": "92fa117929b14ee9da2357f33fc9d9738302d5b5",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796122893,
@@ -37,6 +58,7 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "lievre": "lievre",
         "nixpkgs": "nixpkgs"
       }
     },

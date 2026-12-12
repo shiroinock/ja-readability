@@ -1,0 +1,130 @@
+use ja_readability_core::finding::{
+    Comment, Finding, Project, Quote, Range, Round, Source, Status,
+};
+
+pub fn finding(id: &str, status: Status, source: Source, project: &str, body: &str) -> Finding {
+    let mut finding = Finding::new_draft(
+        id.into(),
+        source,
+        Project {
+            name: project.into(),
+            cwd: None,
+            branch: None,
+            extra: Default::default(),
+        },
+        None,
+        body.into(),
+    );
+    finding.status = status;
+    finding
+}
+
+pub fn findings() -> Vec<Finding> {
+    use Source::*;
+    use Status::*;
+
+    let samples = [
+        (
+            Draft,
+            ClaudeCode,
+            "example-app",
+            "parseDate に日付の検査を足しました。\n空の入力はエラーとして返します。",
+            &["指示語", "指示語"][..],
+        ),
+        (
+            Generating,
+            Orca,
+            "example-app",
+            "formatDate の出力をそろえました。\n月と日は常に二桁にします。",
+            &["用語"],
+        ),
+        (
+            Failed,
+            Chat,
+            "example-app",
+            "readCalendar の戻り値を配列にしました。\n呼び出し側は日付を順番に処理できます。",
+            &["構成"],
+        ),
+        (
+            Confirmed,
+            ClaudeCode,
+            "example-app",
+            "isLeapYear の判定を共通化しました。\n2000 年と 2100 年を試験に加えました。",
+            &["指示語", "構成"],
+        ),
+        (
+            Draft,
+            Other,
+            "example-calendar",
+            "formatWeek の引数に週番号を渡します。\n週の初日は月曜日です。",
+            &["主語"],
+        ),
+        (
+            Generating,
+            ClaudeCode,
+            "example-app",
+            "localDate が参照するタイムゾーンを明記しました。",
+            &["用語"],
+        ),
+        (
+            Failed,
+            Orca,
+            "example-calendar",
+            "buildMonth の試験で月末の表示を確かめました。",
+            &["主語"],
+        ),
+        (
+            Confirmed,
+            Chat,
+            "example-app",
+            "parseDate の入力形式を説明しました。\n例では 2026-01-01 を使います。\n年・月・日の間にハイフンを入れます。",
+            &["指示語"],
+        ),
+    ];
+    samples
+        .into_iter()
+        .enumerate()
+        .map(|(index, (status, source, project, body, tags))| {
+            let id = format!("2026-01-01-{:04}", index + 1);
+            let mut finding = finding(&id, status, source, project, body);
+            finding.tags = tags.iter().map(|tag| (*tag).into()).collect();
+            if matches!(status, Generating | Confirmed) {
+                finding.rounds[0].comments.push(Comment {
+                    id: "c1".into(),
+                    range: Range {
+                        start: 0,
+                        end: body.find(' ').unwrap_or(body.len()),
+                    },
+                    quote: Quote {
+                        exact: body.split(' ').next().unwrap_or_default().into(),
+                        prefix: String::new(),
+                        suffix: String::new(),
+                    },
+                    body: "入力と出力の例を書いてください。".into(),
+                    created_at: "2026-01-01T10:30:00+09:00".into(),
+                    extra: Default::default(),
+                });
+            }
+            if status == Confirmed {
+                finding.rounds.push(Round {
+                    n: 2,
+                    text: body.into(),
+                    comments: Vec::new(),
+                    generated: None,
+                    extra: Default::default(),
+                });
+            }
+            finding
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub fn temporary_dirs(root: &std::path::Path) -> ja_readability_core::dirs::Dirs {
+    ja_readability_core::dirs::Dirs {
+        data: root.join("data"),
+        config: root.join("config"),
+        state: root.join("state"),
+        cache: root.join("cache"),
+    }
+}

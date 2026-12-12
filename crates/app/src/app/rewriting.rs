@@ -182,12 +182,18 @@ impl FindingList {
         }
     }
 
-    pub(super) fn cancel_rewrite(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cancel_rewrite(
+        &mut self,
+        id: &str,
+        confirmed_owner: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(annotation) = self.open_annotation(id, cx) {
             annotation.update(cx, |view, cx| view.flush_editor(cx));
         }
         let Some(result) = self.stop_rewrite(id) else {
-            self.reset_orphaned_rewrite(id, window, cx);
+            self.reset_orphaned_rewrite(id, confirmed_owner, window, cx);
             return;
         };
         match result {
@@ -212,33 +218,40 @@ impl FindingList {
         Some(self.update_rewrite(id, |finding| reset_rewrite(finding, Status::Draft)))
     }
 
-    fn reset_orphaned_rewrite(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn reset_orphaned_rewrite(
+        &mut self,
+        id: &str,
+        confirmed_owner: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dirs) = &self.dirs else { return };
         let store = Findings::new(dirs);
-        let reset = (|| -> Result<Option<Finding>> {
-            let mut finding = store.load(id)?;
-            if finding.status == Status::Generating {
-                if rewrite_owner_pid(&finding).is_some_and(|pid| pid != std::process::id())
-                    && !rewrite_owner_is_gone(&finding)
-                {
-                    return Ok(None);
-                }
-                reset_rewrite(&mut finding, Status::Draft);
-                store.save(&finding)?;
+        let mut finding = match store.load(id) {
+            Ok(finding) => finding,
+            Err(error) => {
+                self.rewrite_save_failed(id, &error, cx);
+                return;
             }
-            Ok(Some(finding))
-        })();
-        match reset {
-            Ok(Some(finding)) => self.publish_rewrite(finding, false, window, cx),
-            Ok(None) => {
+        };
+        if finding.status == Status::Generating {
+            if let Some(owner) = rewrite_owner_pid(&finding)
+                && owner != std::process::id()
+                && confirmed_owner != Some(owner)
+                && !rewrite_owner_is_gone(&finding)
+            {
                 if let Some(annotation) = self.open_annotation(id, cx) {
-                    annotation.update(cx, |view, cx| {
-                        view.show_rewrite_notice(strings::REWRITE_ACTIVE_ELSEWHERE, cx);
-                    });
+                    annotation.update(cx, |view, cx| view.confirm_rewrite_reset(owner, cx));
                 }
+                return;
             }
-            Err(error) => self.rewrite_save_failed(id, &error, cx),
+            reset_rewrite(&mut finding, Status::Draft);
+            if let Err(error) = store.save(&finding) {
+                self.rewrite_save_failed(id, &error, cx);
+                return;
+            }
         }
+        self.publish_rewrite(finding, false, window, cx);
     }
 
     fn update_rewrite(&self, id: &str, change: impl FnOnce(&mut Finding)) -> Result<Finding> {
@@ -333,6 +346,16 @@ pub(super) fn changed_comments(round: &Round) -> impl Iterator<Item = &str> {
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
+}
+
+pub(super) fn mark_changed_comment(round: &mut Round, id: &str) {
+    let mut ids: Vec<_> = changed_comments(round).collect();
+    if !ids.contains(&id) {
+        ids.push(id);
+        round
+            .extra
+            .insert(CHANGED_COMMENTS.into(), serde_json::json!(ids));
+    }
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -621,6 +644,9 @@ mod tests {
 
     #[gpui::test]
     fn cancellation_clears_the_job_even_when_saving_fails(cx: &mut TestAppContext) {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
         let (fixture, cx) = Fixture::open(cx);
         let request = fixture.request(cx);
         let folder = temporary_dirs(fixture._temp.path()).findings().join("2026");
@@ -652,6 +678,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn resetting_a_live_owner_requires_explicit_confirmation(cx: &mut TestAppContext) {
+        let owner = rustix::process::getppid().unwrap();
+        let (fixture, cx) = Fixture::open(cx);
+        click(cx, "annotate-back");
+        let mut finding = fixture.finding();
+        begin_rewrite(&mut finding, owner.as_raw_nonzero().get() as u32);
+        assert!(!rewrite_owner_is_gone(&finding));
+        fixture.store.save(&finding).unwrap();
+        click(cx, "finding-2026-01-01-0042");
+        assert!(cx.debug_bounds("confirm-rewrite-reset").is_none());
+        click(cx, "annotate-reset-rewrite");
+        assert!(cx.debug_bounds("confirm-rewrite-reset").is_some());
+        assert_eq!(fixture.finding(), finding);
+        click(cx, "annotate-reset-rewrite");
+        assert_eq!(fixture.finding().status, Status::Draft);
+        assert!(rewrite_owner_pid(&fixture.finding()).is_none());
+        assert!(cx.debug_bounds("confirm-rewrite-reset").is_none());
+    }
+
+    #[gpui::test]
     fn no_model_is_requested_without_a_setting(cx: &mut TestAppContext) {
         let (fixture, cx) = Fixture::open_with_model(cx, None);
         let request = fixture.request(cx);
@@ -674,7 +720,13 @@ mod tests {
             annotation.update(cx, |view, cx| view.select_range(range.clone(), window, cx))
         });
         cx.simulate_input("入力の例を補ってください。");
-        reply_success(request);
+        request
+            .reply
+            .send(Ok(RewriteResult {
+                text: format!("入力の仕様\n{}", fixture.finding().rounds[0].text),
+                ..Default::default()
+            }))
+            .unwrap();
         let saved = fixture.wait_for_status(cx, Status::Draft);
         let draft = DraftComment::restore(&saved, 1).unwrap();
         assert_eq!(draft.body, "入力の例を補ってください。");
@@ -695,9 +747,10 @@ mod tests {
         assert!(DraftComment::stored(&submitted).is_none());
     }
 
-    #[gpui::test]
-    fn a_new_draft_without_a_matching_range_is_preserved_and_reported(cx: &mut TestAppContext) {
-        let (fixture, cx) = Fixture::open(cx);
+    fn leave_a_draft_without_matching_range(
+        fixture: &Fixture,
+        cx: &mut VisualTestContext,
+    ) -> DraftComment {
         let request = fixture.request(cx);
         let annotation = fixture.annotation(cx);
         let range = fixture.finding().rounds[0].comments[2].range.clone();
@@ -711,7 +764,50 @@ mod tests {
         assert_eq!(draft.range, range);
         assert_eq!(draft.body, "元の処理名を示してください。");
         assert!(DraftComment::restore(&saved, 1).is_none());
-        assert!(cx.debug_bounds("draft-range-missing").is_some());
+        assert!(cx.debug_bounds("draft-notice").is_some());
+        draft
+    }
+
+    #[gpui::test]
+    fn an_unmatched_draft_can_be_reattached_on_the_latest_round(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open(cx);
+        let pending = leave_a_draft_without_matching_range(&fixture, cx);
+        let annotation = fixture.annotation(cx);
+        let range = ja_readability_core::finding::Range {
+            start: 0,
+            end: "parseDate".len(),
+        };
+        cx.update(|window, cx| {
+            annotation.update(cx, |view, cx| view.select_range(range.clone(), window, cx))
+        });
+        let moved = DraftComment::restore(&fixture.finding(), 1).unwrap();
+        assert_eq!(moved.body, pending.body);
+        assert_eq!(moved.range, range);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
+        draw(cx);
+        assert_eq!(fixture.finding().rounds[1].comments[0].body, pending.body);
+    }
+
+    #[gpui::test]
+    fn an_unmatched_draft_can_be_discarded_on_either_round(cx: &mut TestAppContext) {
+        for index in [0, 1] {
+            let (fixture, window) = Fixture::open(cx);
+            leave_a_draft_without_matching_range(&fixture, window);
+            let annotation = fixture.annotation(window);
+            window.update(|window, cx| {
+                annotation.update(cx, |view, cx| view.switch_round(index, window, cx))
+            });
+            click(window, "discard-comment-draft");
+            let saved = fixture.finding();
+            assert!(DraftComment::stored(&saved).is_none());
+            assert_eq!(saved.rounds[0].comments.len(), 3);
+            assert!(saved.rounds[1].comments.is_empty());
+            assert!(window.debug_bounds("draft-notice").is_none());
+        }
     }
 
     #[gpui::test]
@@ -771,6 +867,10 @@ mod tests {
         draw(cx);
         let saved = fixture.finding();
         assert_eq!(saved.rounds[0].comments[0].body, draft.body);
+        assert_eq!(
+            changed_comments(&saved.rounds[1]).collect::<Vec<_>>(),
+            ["c1"]
+        );
         assert!(DraftComment::stored(&saved).is_none());
     }
 

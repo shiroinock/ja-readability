@@ -193,8 +193,8 @@ impl FindingList {
         cx.subscribe_in(
             &annotation,
             window,
-            |view, _, CancelRewrite(id), window, cx| {
-                view.cancel_rewrite(id, window, cx);
+            |view, _, request: &CancelRewrite, window, cx| {
+                view.cancel_rewrite(&request.id, request.confirmed_owner, window, cx);
             },
         )
         .detach();

@@ -149,7 +149,14 @@ impl DraftComment {
             .iter()
             .find(|round| round.n == self.round)
             .and_then(|source| quote(&source.text, &self.range))
-            .and_then(|quote| resolve(&target.text, &self.range, &quote));
+            .and_then(|quote| {
+                let range = resolve(&target.text, &self.range, &quote)?;
+                let prefix_matches =
+                    !quote.prefix.is_empty() && target.text[..range.start].ends_with(&quote.prefix);
+                let suffix_matches =
+                    !quote.suffix.is_empty() && target.text[range.end..].starts_with(&quote.suffix);
+                (prefix_matches || suffix_matches).then_some(range)
+            });
         if let Some(range) = relocated {
             self.round = target.n;
             self.range = Range {
@@ -249,6 +256,44 @@ mod tests {
         assert_eq!(
             resolve("日日日", &Range { start: 1, end: 7 }, &overlapping),
             None
+        );
+    }
+
+    #[test]
+    fn a_new_draft_moves_only_when_the_quote_has_matching_context() {
+        let mut finding = crate::examples::finding(
+            "2026-01-01-0001",
+            Status::Draft,
+            Source::Chat,
+            "example-app",
+            "入力の日付を検査する",
+        );
+        let start = "入力の".len();
+        let draft = DraftComment {
+            range: Range {
+                start,
+                end: start + "日付".len(),
+            },
+            body: "入力例を補う".into(),
+            round: 1,
+            comment_id: None,
+        };
+        draft.save(&mut finding).unwrap();
+        let mut latest = finding.rounds[0].clone();
+        latest.n = 2;
+        latest.text = "出力の日付を表示する".into();
+        finding.rounds.push(latest);
+        DraftComment::relocate_saved(&mut finding).unwrap();
+        assert_eq!(DraftComment::stored(&finding), Some(draft.clone()));
+
+        finding.rounds[1].text = "出力の日付を検査する".into();
+        DraftComment::relocate_saved(&mut finding).unwrap();
+        let moved = DraftComment::restore(&finding, 1).unwrap();
+        assert_eq!(moved.round, 2);
+        assert_eq!(moved.body, draft.body);
+        assert_eq!(
+            &finding.rounds[1].text[moved.range.start..moved.range.end],
+            "日付"
         );
     }
 

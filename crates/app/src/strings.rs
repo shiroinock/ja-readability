@@ -40,7 +40,13 @@ pub const PAST_ROUND_READ_ONLY: &str = "過去の版にはコメントできま�
 pub const REWRITING: &str = "直し案を作っています…";
 pub const STOP_REWRITE: &str = "中止";
 pub const RESET_REWRITE: &str = "下書きに戻す";
-pub const REWRITE_ACTIVE_ELSEWHERE: &str = "別のアプリが直し案を作っています";
+pub const FORCE_RESET_REWRITE: &str = "強制的に下書きに戻す";
+pub const CONFIRM_RESET_REWRITE: &str =
+    "別のアプリが作成中の可能性があります。下書きに戻しますか？";
+pub const DISCARD_COMMENT_DRAFT: &str = "下書きを捨てる";
+pub const OPEN_COMMENT_DRAFT: &str = "下書きの版を開く";
+pub const OPEN_LATEST_ROUND: &str = "最新の版を開く";
+pub const RESOLVE_OTHER_DRAFT: &str = "先に書きかけのコメントを確認してください";
 pub const RETRY_REWRITE: &str = "もう一度";
 pub const REWRITE_FAILED: &str = "直し案を作れませんでした";
 pub const REWRITE_SAVE_FAILED: &str = "直し案の作成状態を保存できません";
@@ -63,11 +69,11 @@ pub fn comments_deleted_after_request(count: usize) -> String {
 }
 
 pub fn comment_draft_in_round(n: u32) -> String {
-    format!("版 {n} に書きかけのコメントがあります")
+    format!("版 {n} に下書きがあります。元の版で編集を続けるか、下書きを捨ててください")
 }
 
 pub fn comment_draft_range_missing(n: u32) -> String {
-    format!("最新の版で範囲が見つからないため、書きかけのコメントを版 {n} に残しました")
+    format!("下書きは版 {n} にあります。最新の版で範囲を選び直すか、下書きを捨ててください")
 }
 pub const BACK_WITHOUT_SAVING: &str = "もう一度「一覧へ戻る」を押すと保存せずに戻ります";
 pub const CLOSE_WITHOUT_SAVING: &str = "もう一度窓を閉じると保存せずに終了します";

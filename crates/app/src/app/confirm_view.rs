@@ -152,6 +152,7 @@ impl ConfirmView {
                 cx.notify();
             }
             Ok(None) => {
+                self.discard_requested = false;
                 self.discard_draft_requested = true;
                 cx.notify();
             }
@@ -913,29 +914,38 @@ mod tests {
     }
 
     #[gpui::test]
-    fn clears_hidden_comment_drafts_from_the_preview(cx: &mut TestAppContext) {
-        for malformed in [true, false] {
+    fn discard_confirmation_depends_on_the_saved_draft_body(cx: &mut TestAppContext) {
+        for body in [None, Some(""), Some("入力例について追記する。")] {
             let (fixture, window) = Fixture::open_with(cx, |finding| {
                 finding.extra.insert("example".into(), true.into());
-                if malformed {
-                    finding
-                        .extra
-                        .insert("draftComment".into(), "古い形式".into());
-                } else {
+                if let Some(body) = body {
                     DraftComment {
                         range: ja_readability_core::finding::Range { start: 2, end: 11 },
-                        body: "入力例について追記する。".into(),
+                        body: body.into(),
                         round: 2,
                         comment_id: Some("c404".into()),
                     }
                     .save(finding)
                     .unwrap();
+                } else {
+                    finding
+                        .extra
+                        .insert("draftComment".into(), "古い形式".into());
                 }
             });
             let before = fixture.current();
             assert!(DraftComment::restore(&before, 1).is_none());
             assert!(window.debug_bounds("confirm-comment-draft").is_some());
             click(window, "confirm-discard-comment-draft");
+            if body.is_some_and(|body| !body.is_empty()) {
+                assert!(
+                    window
+                        .debug_bounds("confirm-discard-draft-prompt")
+                        .is_some()
+                );
+                assert_eq!(fixture.current(), before);
+                click(window, "confirm-discard-comment-draft");
+            }
             let saved = fixture.current();
             assert!(!DraftComment::exists(&saved));
             assert_eq!(saved.status, Status::Draft);
@@ -945,6 +955,37 @@ mod tests {
             click(window, "confirm-save");
             assert_eq!(fixture.current().status, Status::Confirmed);
         }
+    }
+
+    #[gpui::test]
+    fn a_draft_left_on_an_older_round_requires_two_presses(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open_with(cx, |finding| {
+            DraftComment {
+                range: finding.rounds[0].comments[2].range.clone(),
+                body: "変更前の処理名を確認する。".into(),
+                round: 1,
+                comment_id: None,
+            }
+            .save(finding)
+            .unwrap();
+        });
+        let before = fixture.current();
+        assert_eq!(DraftComment::stored(&before).unwrap().round, 1);
+        assert!(DraftComment::for_editor(&before, 0).is_none());
+        let page = fixture.page(cx);
+        cx.update(|_, cx| {
+            page.update(cx, |view, cx| {
+                // 指摘の破棄確認が残っていても、下書きの破棄確認に切り替える。
+                view.discard_requested = true;
+                cx.notify();
+            })
+        });
+        click(cx, "confirm-discard-comment-draft");
+        assert!(cx.debug_bounds("confirm-discard-draft-prompt").is_some());
+        assert!(cx.read(|cx| !page.read(cx).discard_requested));
+        assert_eq!(fixture.current(), before);
+        click(cx, "confirm-discard-comment-draft");
+        assert!(!DraftComment::exists(&fixture.current()));
     }
 
     #[gpui::test]

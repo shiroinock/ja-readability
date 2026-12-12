@@ -49,7 +49,7 @@ pub fn read_for_decision(
     Ok(current)
 }
 
-/// 編集欄で開ける下書きの破棄には確認が要る。確認待ちでは保存しない。
+/// 本文がある下書きの破棄には確認が要る。確認待ちでは保存しない。
 pub fn discard_comment_draft(
     store: &Findings,
     previewed: &Finding,
@@ -63,10 +63,7 @@ pub fn discard_comment_draft(
             && DraftComment::same_saved_draft(&current, previewed),
         strings::CONFIRM_CHANGED
     );
-    if !confirmed
-        && (0..current.rounds.len())
-            .any(|index| DraftComment::for_editor(&current, index).is_some())
-    {
+    if !confirmed && DraftComment::stored(&current).is_some_and(|draft| !draft.body.is_empty()) {
         return Ok(None);
     }
     DraftComment::clear(&mut current);

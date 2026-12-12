@@ -3,6 +3,7 @@ mod annotate;
 mod app;
 #[cfg(feature = "capture")]
 mod capture;
+mod confirm;
 #[cfg(any(feature = "capture", test))]
 mod examples;
 mod hook;

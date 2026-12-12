@@ -276,7 +276,7 @@ impl FindingList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rewritten.insert(finding.id.clone());
+        self.locally_saved.insert(finding.id.clone());
         if let Some(annotation) = self.open_annotation(&finding.id, cx) {
             annotation.update(cx, |view, cx| {
                 view.apply_rewrite(finding.clone(), select_latest, window, cx)

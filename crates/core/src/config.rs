@@ -15,6 +15,13 @@ pub const DEFAULT_MAX_TRANSCRIPT_BYTES: u64 = 20 * 1024 * 1024;
 pub struct Config {
     pub transcript: TranscriptConfig,
     pub rewrite: RewriteConfig,
+    pub tags: TagsConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TagsConfig {
+    #[serde(default)]
+    pub extra: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -71,6 +78,13 @@ mod tests {
     fn overrides_rewrite_model() {
         let c = Config::parse("[rewrite]\nmodel = 'example-model'\n").unwrap();
         assert_eq!(c.rewrite.model.as_deref(), Some("example-model"));
+    }
+
+    #[test]
+    fn reads_extra_tags() {
+        let c = Config::parse("[tags]\nextra = ['用語', '例']\n").unwrap();
+        assert_eq!(c.tags.extra, ["用語", "例"]);
+        assert!(Config::parse("[tags]").unwrap().tags.extra.is_empty());
     }
 
     #[test]

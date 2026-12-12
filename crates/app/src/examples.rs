@@ -216,6 +216,20 @@ pub fn rewrite(failed: bool) -> Finding {
     }
 }
 
+#[cfg(any(feature = "capture", test))]
+pub fn confirmation() -> Finding {
+    let mut finding = annotation();
+    let latest = finding.rounds.last_mut().unwrap();
+    latest.text = latest.text.replace(
+        "前の処理はそのままです。",
+        "引き継いだ処理は 〔要確認:変更前の関数名〕 です。",
+    );
+    finding.tags = vec!["指示語".into(), "構成".into()];
+    finding.note =
+        Some("戻り値を判断できるよう、本文にエラー名を書く。\n変更前の関数名は要確認。".into());
+    finding
+}
+
 #[cfg(test)]
 pub fn temporary_dirs(root: &std::path::Path) -> ja_readability_core::dirs::Dirs {
     ja_readability_core::dirs::Dirs {

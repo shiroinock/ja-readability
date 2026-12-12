@@ -30,6 +30,7 @@ use crate::model::{absolute_time, project_name};
 use crate::strings;
 
 pub(super) struct BackToList;
+pub(super) struct OpenConfirmation(pub String);
 pub(super) struct CancelRewrite {
     pub id: String,
     pub confirmed_owner: Option<u32>,
@@ -68,6 +69,7 @@ struct Editor {
 }
 
 impl EventEmitter<BackToList> for AnnotateView {}
+impl EventEmitter<OpenConfirmation> for AnnotateView {}
 impl EventEmitter<RequestRewrite> for AnnotateView {}
 impl EventEmitter<CancelRewrite> for AnnotateView {}
 
@@ -120,6 +122,15 @@ impl AnnotateView {
         matches!(self.finding.status, Status::Draft | Status::Failed)
             && annotate::can_comment(&self.finding, self.index)
             && !self.round().comments.is_empty()
+    }
+
+    fn can_confirm(&self) -> bool {
+        self.index + 1 == self.finding.rounds.len() && crate::confirm::can_confirm(&self.finding)
+    }
+
+    pub(super) fn show_confirmation_unavailable(&mut self, cx: &mut Context<Self>) {
+        self.error = Some(strings::CONFIRM_CHANGED);
+        cx.notify();
     }
 
     pub(super) fn show_rewrite(&mut self, started: Instant, cx: &mut Context<Self>) {
@@ -984,6 +995,20 @@ impl Render for AnnotateView {
                                         },
                                     )),
                                 ),
+                        )
+                    })
+                    .when(self.can_confirm(), |bar| {
+                        bar.child(
+                            div()
+                                .id("annotate-confirm")
+                                .debug_selector(|| "annotate-confirm".into())
+                                .child(Button::new("open-confirm", strings::CONFIRM).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        if view.can_confirm() && view.flush_editor(cx) {
+                                            cx.emit(OpenConfirmation(view.id().to_owned()));
+                                        }
+                                    }),
+                                )),
                         )
                     }),
             )

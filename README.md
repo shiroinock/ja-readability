@@ -43,6 +43,13 @@ Claude Code 2.1.346 で、`--setting-sources user` を指定すると元のプ�
 OAuth で認証して会話の写しから分岐できることを確認しました。
 ユーザー設定のフックは動きます。会話なしで作り直す場合にも同じ設定を使います。
 
+### 指摘を確定する
+
+指摘を送ったら、本文にコメントを書いて直し案を頼みます。
+最後の版を読み、上の「確定する」を押すと、タグとひとことを添えて指摘を保存できます。
+タグの候補は設定ファイルの `[tags]` に `extra = ["用語"]` のように書いて追加できます。
+要確認の箇所が残っていても確定できます。確定した指摘は一覧から開いて、最後の版と保存内容を読めます。
+
 ### CLI
 
 ```sh
@@ -75,10 +82,16 @@ nix build              # checkPhase で cargo test --workspace も流れる
 nix flake check
 ```
 
-試験は、`claude` を呼ばず、会話の例もすべて作り物です(ネットワークには出ません)。
+通常の試験は、`claude` を呼ばず、会話の例もすべて作り物です(ネットワークには出ません)。
+
+実際の Claude Code で分岐から保存までを手動で確かめるには、認証済みの `claude` を `PATH` に置き、
+`JR_REAL_CLAUDE_E2E=1`、`JR_E2E_TRANSCRIPT` に作り物の会話の写し（JSONL）の絶対パス、
+`JR_E2E_MESSAGE_UUID` に対象の応答の UUID を設定し、
+`cargo test -p ja-readability-core --test real_claude real_claude_end_to_end -- --ignored` を実行します。
+この試験は Claude Code に会話を渡し、トークンを使います。
 
 画面の見た目を PNG に書き出す `--capture` は、作り物の指摘で一覧または指摘画面を描きます(通常のビルドには含みません)。gpui の画像の書き出しが対応しているのは今のところ macOS だけなので、Linux では動きません。
 
 ```sh
-cargo run --features capture -- --capture <フォルダ> [--page inbox|annotate|rewriting|failed] [--theme paper|ink]
+cargo run --features capture -- --capture <フォルダ> [--page inbox|annotate|rewriting|failed|confirm] [--theme paper|ink]
 ```

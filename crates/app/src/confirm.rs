@@ -21,7 +21,7 @@ pub fn can_discard(finding: &Finding) -> bool {
     matches!(finding.status, Status::Draft | Status::Failed)
 }
 
-fn read_previewed(store: &Findings, previewed: &Finding) -> Result<Finding> {
+pub fn read_previewed(store: &Findings, previewed: &Finding) -> Result<Finding> {
     let current = store.load(&previewed.id)?;
     ensure!(
         current.rounds.last().map(|r| (r.n, &r.text))
@@ -49,7 +49,12 @@ pub fn read_for_decision(
     Ok(current)
 }
 
-pub fn discard_comment_draft(store: &Findings, previewed: &Finding) -> Result<Finding> {
+/// 編集欄で開ける下書きの破棄には確認が要る。確認待ちでは保存しない。
+pub fn discard_comment_draft(
+    store: &Findings,
+    previewed: &Finding,
+    confirmed: bool,
+) -> Result<Option<Finding>> {
     let mut current = read_previewed(store, previewed)?;
     ensure!(
         can_discard(&current)
@@ -58,9 +63,15 @@ pub fn discard_comment_draft(store: &Findings, previewed: &Finding) -> Result<Fi
             && DraftComment::same_saved_draft(&current, previewed),
         strings::CONFIRM_CHANGED
     );
+    if !confirmed
+        && (0..current.rounds.len())
+            .any(|index| DraftComment::for_editor(&current, index).is_some())
+    {
+        return Ok(None);
+    }
     DraftComment::clear(&mut current);
     store.save(&current)?;
-    Ok(current)
+    Ok(Some(current))
 }
 
 pub fn commit(
@@ -284,7 +295,7 @@ mod tests {
             .insert("draftComment".into(), "別の下書き".into());
         store.save(&current).unwrap();
         assert_eq!(
-            discard_comment_draft(&store, &previewed)
+            discard_comment_draft(&store, &previewed, true)
                 .unwrap_err()
                 .to_string(),
             strings::CONFIRM_CHANGED,

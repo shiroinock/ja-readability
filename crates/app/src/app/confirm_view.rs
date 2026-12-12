@@ -14,7 +14,7 @@ use lievre_gpui::ui::{ActiveTheme, hsla, sans};
 
 use crate::confirm::{
     Decision, Preview, Tags, can_confirm, can_discard, commit, discard_comment_draft,
-    read_for_decision, unknown_count,
+    read_for_decision, read_previewed, unknown_count,
 };
 use crate::model::project_name;
 use crate::strings;
@@ -36,6 +36,7 @@ pub(super) struct ConfirmView {
     tags_failed: bool,
     save_error: Option<&'static str>,
     discard_requested: bool,
+    discard_draft_requested: bool,
     finished: bool,
 }
 
@@ -73,6 +74,7 @@ impl ConfirmView {
             cx.subscribe(&input, |view, _, event, cx| {
                 if *event == TextareaEvent::Changed {
                     view.discard_requested = false;
+                    view.discard_draft_requested = false;
                     cx.notify();
                 }
             })
@@ -90,6 +92,7 @@ impl ConfirmView {
             tags_failed,
             save_error: None,
             discard_requested: false,
+            discard_draft_requested: false,
             finished: false,
         }
     }
@@ -103,6 +106,7 @@ impl ConfirmView {
             return;
         }
         let Some(store) = &self.store else { return };
+        self.discard_draft_requested = false;
         let decision = if discard {
             Decision::Discard
         } else {
@@ -138,12 +142,17 @@ impl ConfirmView {
         if self.finished {
             return;
         }
-        match discard_comment_draft(store, &self.finding) {
-            Ok(finding) => {
+        match discard_comment_draft(store, &self.finding, self.discard_draft_requested) {
+            Ok(Some(finding)) => {
                 self.finding = finding;
                 self.save_error = None;
                 self.discard_requested = false;
+                self.discard_draft_requested = false;
                 cx.emit(ConfirmEvent::CommentDraftDiscarded);
+                cx.notify();
+            }
+            Ok(None) => {
+                self.discard_draft_requested = true;
                 cx.notify();
             }
             Err(error) => self.report_save_error(
@@ -155,16 +164,89 @@ impl ConfirmView {
     }
 
     fn report_save_error(&mut self, error: &anyhow::Error, discard: bool, cx: &mut Context<Self>) {
-        self.save_error = Some(match error.to_string().as_str() {
+        let message = match error.to_string().as_str() {
             strings::CONFIRM_CHANGED => strings::CONFIRM_CHANGED,
             strings::CONFIRM_COMMENT_DRAFT if discard => {
                 strings::DISCARD_FINDING_WITH_COMMENT_DRAFT
             }
             strings::CONFIRM_COMMENT_DRAFT => strings::CONFIRM_COMMENT_DRAFT,
             _ => strings::CONFIRM_SAVE_FAILED,
-        });
+        };
+        self.save_error = Some(message);
+        if matches!(
+            message,
+            strings::CONFIRM_COMMENT_DRAFT | strings::DISCARD_FINDING_WITH_COMMENT_DRAFT
+        ) && let Some(store) = &self.store
+        {
+            match read_previewed(store, &self.finding) {
+                Ok(finding) if finding.status == self.finding.status => {
+                    self.finding = finding;
+                }
+                Ok(_) => self.save_error = Some(strings::CONFIRM_CHANGED),
+                Err(error) if error.to_string() == strings::CONFIRM_CHANGED => {
+                    self.save_error = Some(strings::CONFIRM_CHANGED);
+                }
+                Err(_) => {}
+            }
+        }
         self.discard_requested = false;
+        self.discard_draft_requested = false;
         cx.notify();
+    }
+
+    fn comment_draft_actions(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(self.discard_draft_requested, |panel| {
+                panel.child(
+                    div()
+                        .id("confirm-discard-draft-prompt")
+                        .debug_selector(|| "confirm-discard-draft-prompt".into())
+                        .child(Text::new(strings::DISCARD_SAVED_COMMENT_DRAFT_PROMPT)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(self.discard_draft_requested, |actions| {
+                        actions.child(
+                            div()
+                                .id("confirm-keep-comment-draft")
+                                .debug_selector(|| "confirm-keep-comment-draft".into())
+                                .child(
+                                    Button::new("keep-comment-draft", strings::CANCEL).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.discard_draft_requested = false;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("confirm-discard-comment-draft")
+                            .debug_selector(|| "confirm-discard-comment-draft".into())
+                            .child(
+                                Button::new(
+                                    "discard-comment-draft",
+                                    strings::DISCARD_SAVED_COMMENT_DRAFT,
+                                )
+                                .variant(if self.discard_draft_requested {
+                                    Variant::Danger
+                                } else {
+                                    Variant::Secondary
+                                })
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.discard_saved_draft(cx)),
+                                ),
+                            ),
+                    ),
+            )
     }
 
     fn preview_status(&self) -> &'static str {
@@ -255,6 +337,7 @@ impl ConfirmView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.tags.set(index, !checked);
                         view.discard_requested = false;
+                        view.discard_draft_requested = false;
                         cx.notify();
                     }))
             }))
@@ -436,14 +519,13 @@ impl Render for ConfirmView {
                                             div()
                                                 .id("confirm-comment-draft")
                                                 .debug_selector(|| "confirm-comment-draft".into())
-                                                .flex().flex_col().gap_2()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
                                                 .child(Text::new(warning))
-                                                .when(preview.has_comment_draft, |notice| notice.child(
-                                                    div().id("confirm-discard-comment-draft")
-                                                        .debug_selector(|| "confirm-discard-comment-draft".into())
-                                                        .child(Button::new("discard-comment-draft", strings::DISCARD_SAVED_COMMENT_DRAFT)
-                                                            .on_click(cx.listener(|view, _, _, cx| view.discard_saved_draft(cx))))
-                                                )),
+                                                .when(preview.has_comment_draft, |notice| {
+                                                    notice.child(self.comment_draft_actions(cx))
+                                                }),
                                         )
                                     })
                                     .child(
@@ -457,7 +539,10 @@ impl Render for ConfirmView {
                                             .border_1()
                                             .border_color(hsla(palette.border))
                                             .child(preview_row("id", preview.id.to_owned()))
-                                            .child(preview_row("status", self.preview_status().into()))
+                                            .child(preview_row(
+                                                "status",
+                                                self.preview_status().into(),
+                                            ))
                                             .child(preview_row(
                                                 "rounds",
                                                 strings::preview_rounds(
@@ -513,7 +598,8 @@ impl Render for ConfirmView {
                             ),
                     )
                     .when_some(
-                        self.save_error.filter(|error| Some(*error) != draft_warning),
+                        self.save_error
+                            .filter(|error| Some(*error) != draft_warning),
                         |bar, error| {
                             bar.child(
                                 div()
@@ -777,49 +863,53 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shows_the_draft_warning_in_the_preview_for_both_actions(cx: &mut TestAppContext) {
-        let (fixture, cx) = Fixture::open(cx);
-        let page = fixture.page(cx);
-        click(cx, "confirm-discard");
-        assert!(cx.read(|cx_app| {
-            fixture
-                .root
-                .read(cx_app)
-                .confirmation
-                .as_ref()
-                .unwrap()
-                .0
-                .read(cx_app)
-                .discard_requested
-        }));
-
-        let mut current = fixture.current();
-        crate::annotate::DraftComment {
-            range: ja_readability_core::finding::Range { start: 2, end: 11 },
-            body: "日付の例を確認する。".into(),
-            round: 2,
-            comment_id: None,
+    fn both_actions_offer_to_discard_a_draft_added_after_opening(cx: &mut TestAppContext) {
+        for discard in [false, true] {
+            let (fixture, window) = Fixture::open(cx);
+            let page = fixture.page(window);
+            if discard {
+                click(window, "confirm-discard");
+                assert!(window.read(|cx| page.read(cx).discard_requested));
+            }
+            let mut current = fixture.current();
+            DraftComment {
+                range: ja_readability_core::finding::Range { start: 2, end: 11 },
+                body: "日付の例を確認する。".into(),
+                round: 2,
+                comment_id: None,
+            }
+            .save(&mut current)
+            .unwrap();
+            fixture.store.save(&current).unwrap();
+            click(
+                window,
+                if discard {
+                    "confirm-discard"
+                } else {
+                    "confirm-save"
+                },
+            );
+            assert!(window.debug_bounds("confirm-comment-draft").is_some());
+            assert_eq!(
+                window.read(|cx| page.read(cx).draft_warning(true)),
+                Some(if discard {
+                    strings::DISCARD_FINDING_WITH_COMMENT_DRAFT
+                } else {
+                    strings::CONFIRM_COMMENT_DRAFT
+                }),
+            );
+            assert_eq!(fixture.current(), current);
+            click(window, "confirm-discard-comment-draft");
+            assert!(
+                window
+                    .debug_bounds("confirm-discard-draft-prompt")
+                    .is_some()
+            );
+            assert_eq!(fixture.current(), current);
+            click(window, "confirm-discard-comment-draft");
+            assert!(!DraftComment::exists(&fixture.current()));
+            assert!(window.debug_bounds("confirm-comment-draft").is_none());
         }
-        .save(&mut current)
-        .unwrap();
-        fixture.store.save(&current).unwrap();
-        // 確認を出したあとで保存された書きかけも読み直す。
-        click(cx, "confirm-discard");
-        assert!(cx.debug_bounds("confirm-comment-draft").is_some());
-        assert_eq!(
-            cx.read(|cx| page.read(cx).draft_warning(false)),
-            Some(strings::DISCARD_FINDING_WITH_COMMENT_DRAFT)
-        );
-        click(cx, "confirm-save");
-        assert!(cx.debug_bounds("confirm-comment-draft").is_some());
-        assert_eq!(
-            cx.read(|cx| page.read(cx).draft_warning(false)),
-            Some(strings::CONFIRM_COMMENT_DRAFT)
-        );
-        assert_eq!(fixture.current(), current);
-        click(cx, "confirm-back");
-        click(cx, "annotate-confirm");
-        assert!(cx.debug_bounds("confirm-comment-draft").is_some());
     }
 
     #[gpui::test]
@@ -869,6 +959,15 @@ mod tests {
             .save(finding)
             .unwrap();
         });
+        let before = fixture.current();
+        click(cx, "confirm-discard-comment-draft");
+        assert_eq!(fixture.current(), before);
+        assert!(cx.debug_bounds("confirm-discard-draft-prompt").is_some());
+        click(cx, "confirm-keep-comment-draft");
+        assert!(cx.debug_bounds("confirm-discard-draft-prompt").is_none());
+        assert_eq!(fixture.current(), before);
+        click(cx, "confirm-discard-comment-draft");
+        assert_eq!(fixture.current(), before);
         click(cx, "confirm-discard-comment-draft");
         click(cx, "confirm-back");
         click(cx, "annotate-confirm");

@@ -145,6 +145,11 @@ impl DraftComment {
         }
     }
 
+    pub fn for_editor(finding: &Finding, index: usize) -> Option<Self> {
+        let draft = Self::restore(finding, index)?;
+        (draft.comment_id.is_some() || index + 1 == finding.rounds.len()).then_some(draft)
+    }
+
     pub fn move_to_latest(&mut self, finding: &Finding) {
         let Some(target) = finding.rounds.last() else {
             return;

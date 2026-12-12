@@ -136,12 +136,21 @@ impl AnnotateView {
 
     pub(super) fn comment_draft_discarded(
         &mut self,
-        finding: Finding,
+        mut finding: Finding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editor = None;
-        self.apply_rewrite(finding, true, window, cx);
+        ensure_first_round(&mut finding);
+        let before = self.round();
+        let index = finding
+            .rounds
+            .iter()
+            .position(|round| round.n == before.n)
+            .unwrap_or(finding.rounds.len() - 1);
+        let text_changed = before.text != finding.rounds[index].text;
+        self.index = index;
+        self.record_saved_finding(finding);
+        self.close_editor(text_changed, window, cx);
     }
 
     pub(super) fn show_rewrite(&mut self, started: Instant, cx: &mut Context<Self>) {
@@ -336,9 +345,7 @@ impl AnnotateView {
     }
 
     fn restore_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(draft) = DraftComment::restore(&self.finding, self.index)
-            && (draft.comment_id.is_some() || self.index + 1 == self.finding.rounds.len())
-        {
+        if let Some(draft) = DraftComment::for_editor(&self.finding, self.index) {
             self.open_editor(draft, window, cx);
         }
     }
@@ -442,8 +449,23 @@ impl AnnotateView {
             DraftComment::clear(finding);
             Ok(())
         }) {
-            self.editor = None;
+            self.close_editor(false, window, cx);
             self.prose.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_editor(&mut self, text_changed: bool, window: &Window, cx: &mut Context<Self>) {
+        self.editor = None;
+        self.selected = None;
+        if text_changed || self.prose.read(cx).selected_range().is_some() {
+            (self.prose, self._prose_events) = Self::make_prose(self.round(), window, cx);
+        } else {
+            let marks = marks(self.round());
+            self.prose.update(cx, |prose, cx| {
+                prose.set_marks(marks, cx);
+                prose.set_active_mark(None, cx);
+            });
         }
         cx.notify();
     }
@@ -644,12 +666,16 @@ impl AnnotateView {
                 prose.set_active_mark(None, cx);
             });
         }
-        self.finding = finding;
-        self.saved_at = Some(absolute_time(Local::now()));
-        self.saved_changes = true;
+        self.record_saved_finding(finding);
         self.error = None;
         self.unsaved_leave = None;
         cx.notify();
+    }
+
+    fn record_saved_finding(&mut self, finding: Finding) {
+        self.finding = finding;
+        self.saved_at = Some(absolute_time(Local::now()));
+        self.saved_changes = true;
     }
 
     fn draft_in_other_round(&self) -> Option<DraftComment> {
@@ -1317,6 +1343,54 @@ mod tests {
             });
         });
         draw(cx);
+    }
+
+    #[gpui::test]
+    fn discarding_a_draft_from_preview_clears_selection_but_keeps_rewrite_state(
+        cx: &mut TestAppContext,
+    ) {
+        let sample = finding(
+            "2026-01-01-0042",
+            Status::Draft,
+            Source::Chat,
+            "example-app",
+            "parseDate の戻り値は日付です。",
+        );
+        cx.update(|cx| load_theme(cx, Mode::Paper));
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AnnotateView::new(sample, None, None, window, cx));
+        cx.simulate_resize(window_size());
+        draw(cx);
+        let prose = cx.debug_bounds("annotate-prose").unwrap();
+        cx.simulate_click(
+            point(prose.left() + px(110.), prose.top() + px(24.)),
+            Modifiers::none(),
+        );
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        draw(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.editor.is_some());
+                assert!(view.prose.read(cx).selected_range().is_some());
+                view.select_thread(0, cx);
+                let started = Instant::now();
+                view.rewrite_started = Some(started);
+                view.confirm_rewrite_owner = Some(42);
+                view.error = Some(strings::REWRITE_SAVE_FAILED);
+                let refreshed = view.finding.clone();
+                view.comment_draft_discarded(refreshed, window, cx);
+                assert!(view.editor.is_none());
+                assert!(view.selected.is_none());
+                assert!(view.prose.read(cx).selected_range().is_none());
+                assert_eq!(view.rewrite_started, Some(started));
+                assert_eq!(view.confirm_rewrite_owner, Some(42));
+                assert_eq!(view.error, Some(strings::REWRITE_SAVE_FAILED));
+            })
+        });
     }
 
     #[gpui::test]

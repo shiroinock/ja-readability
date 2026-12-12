@@ -14,6 +14,19 @@ use crate::proc::{CancelHandle, redact};
 
 const REWRITE_ERROR: &str = "rewriteError";
 
+pub fn rewrite_error(finding: &Finding) -> Option<&str> {
+    finding.extra.get(REWRITE_ERROR)?.get("message")?.as_str()
+}
+
+pub fn rewrite_failed_at(finding: &Finding) -> Option<&str> {
+    finding.extra.get(REWRITE_ERROR)?.get("at")?.as_str()
+}
+
+pub fn reset_rewrite(finding: &mut Finding, status: Status) {
+    finding.status = status;
+    finding.extra.remove(REWRITE_ERROR);
+}
+
 pub struct RewriteContext<'a> {
     pub dirs: &'a Dirs,
     pub rules: Option<String>,
@@ -88,8 +101,7 @@ pub fn request_rewrite(
         .map(|answer| answer.comment.clone())
         .collect();
     let mut updated = finding.clone();
-    updated.status = Status::Draft;
-    updated.extra.remove(REWRITE_ERROR);
+    reset_rewrite(&mut updated, Status::Draft);
     let fork = session
         .filter(|_| result.forked)
         .map(|session| json!({ "from": session.session_id, "persisted": false }));

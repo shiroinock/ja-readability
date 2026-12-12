@@ -66,7 +66,14 @@ pub fn resolve(text: &str, range: &Range, quote: &Quote) -> Option<std::ops::Ran
 }
 
 pub fn can_comment(finding: &Finding, round: usize) -> bool {
-    finding.status == Status::Draft && finding.rounds.len().checked_sub(1) == Some(round)
+    comments_open(finding) && finding.rounds.len().checked_sub(1) == Some(round)
+}
+
+fn comments_open(finding: &Finding) -> bool {
+    matches!(
+        finding.status,
+        Status::Draft | Status::Generating | Status::Failed
+    )
 }
 
 pub fn can_edit(finding: &Finding, round: usize, id: &str) -> bool {
@@ -109,14 +116,22 @@ pub struct DraftComment {
 }
 
 impl DraftComment {
+    pub fn stored(finding: &Finding) -> Option<Self> {
+        serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()
+    }
+
     pub fn restore(finding: &Finding, index: usize) -> Option<Self> {
-        let draft: Self = serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()?;
+        let draft = Self::stored(finding)?;
         let round = finding.rounds.get(index)?;
-        if !can_comment(finding, index) || draft.round != round.n {
+        if !comments_open(finding) || draft.round != round.n {
             return None;
         }
         if let Some(id) = &draft.comment_id {
-            can_edit(finding, index, id).then_some(draft)
+            round
+                .comments
+                .iter()
+                .any(|comment| &comment.id == id)
+                .then_some(draft)
         } else {
             quote(&round.text, &draft.range).map(|_| draft)
         }
@@ -258,7 +273,9 @@ mod tests {
         assert_eq!(next_comment_id(&mut finding).unwrap(), "c8");
         assert_eq!(next_comment_id(&mut finding).unwrap(), "c9");
         finding.status = Status::Generating;
-        assert!(!can_comment(&finding, 1));
+        assert!(can_comment(&finding, 1));
+        finding.status = Status::Failed;
+        assert!(can_comment(&finding, 1));
         DraftComment::clear(&mut finding);
         assert!(!finding.extra.contains_key(DRAFT));
     }

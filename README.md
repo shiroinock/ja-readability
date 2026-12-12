@@ -4,8 +4,8 @@ Claude の応答が読みづらかったとき、その応答を `/jr` ひとつ
 「ここで何がわからないか」をコメントして直し案をもらい、確定した指摘から
 Claude への日本語の書き方のルールを育てるための道具です。
 
-指摘を送って保存し、一覧で絞り込めます。
-本文にコメントを書く画面と直し案の画面は、次の段で作ります。設計は [docs/design.md](docs/design.md)。
+指摘を送って保存し、一覧で絞り込めます。本文の範囲にコメントを書き、直し案を頼めます。
+設計は [docs/design.md](docs/design.md)。
 
 ## 使い方
 
@@ -29,6 +29,19 @@ hook が使えない環境のために、スキル(`plugin/skills/jr/SKILL.md`)�
 `jr send --session …` を流す形の控えにもなっています(こちらは 1 ターン分のトークンを使います)。
 
 Orca のチャットの中身も Claude Code なので、同じ入口が使えます。
+
+### 直し案を作る
+
+指摘の本文で範囲を選び、コメントを送って「直し案を作る」を押します。
+アプリは実際に `claude` を呼び、毎回元の会話から分岐して直し案を作ります。
+直し案の作成にはトークンを使い、分岐した会話は保存しません。
+モデルは設定ファイルの `[rewrite]` の `model` で指定できます。
+省略すると元の会話のモデルを使い、モデルが記録されていない場合は Claude Code の既定値を使います。
+
+Claude Code 2.1.346 で、`--setting-sources user` を指定すると元のプロジェクトで起動しても、
+プロジェクトとローカルの設定の `UserPromptSubmit`・`SessionStart` フックが動かず、
+OAuth で認証して会話の写しから分岐できることを確認しました。
+ユーザー設定のフックは動きます。会話なしで作り直す場合にも同じ設定を使います。
 
 ### CLI
 
@@ -67,5 +80,5 @@ nix flake check
 画面の見た目を PNG に書き出す `--capture` は、作り物の指摘で一覧または指摘画面を描きます(通常のビルドには含みません)。gpui の画像の書き出しが対応しているのは今のところ macOS だけなので、Linux では動きません。
 
 ```sh
-cargo run --features capture -- --capture <フォルダ> [--page inbox|annotate] [--theme paper|ink]
+cargo run --features capture -- --capture <フォルダ> [--page inbox|annotate|rewriting|failed] [--theme paper|ink]
 ```

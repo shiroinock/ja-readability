@@ -6,6 +6,7 @@ use anyhow::Result;
 use chrono::{DateTime, Local};
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::finding::{Finding, Findings, Status};
+use ja_readability_core::rewrite::mark_failed;
 
 use crate::strings;
 
@@ -65,6 +66,22 @@ impl Model {
         {
             *finding = replacement;
         }
+    }
+
+    pub fn recover_interrupted_rewrites(dirs: &Dirs) -> Result<()> {
+        let store = Findings::new(dirs);
+        let model = Self::load(dirs, SentTimes::new())?;
+        let mut result = Ok(());
+        for finding in model
+            .findings
+            .iter()
+            .filter(|f| f.status == Status::Generating)
+        {
+            if let Err(error) = store.save(&mark_failed(finding, &strings::REWRITE_INTERRUPTED)) {
+                result = Err(error);
+            }
+        }
+        result
     }
 
     pub fn new(mut findings: Vec<Finding>, sent_times: SentTimes) -> Self {

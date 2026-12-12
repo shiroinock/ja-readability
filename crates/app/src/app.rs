@@ -1,4 +1,8 @@
 mod annotate_view;
+mod rewriting;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui::prelude::FluentBuilder;
@@ -7,6 +11,7 @@ use gpui::{
     ParentElement, Pixels, Render, SharedString, Size, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, WindowAppearance, WindowBounds, WindowOptions, div, px, size,
 };
+use ja_readability_core::backend::Backend;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::finding::{Findings, Status};
 use lievre_gpui::core::theme::{Mode, Theme, ThemeSetting};
@@ -19,7 +24,8 @@ use lievre_gpui::ui::{ActiveTheme, LievreTheme, hsla, sans};
 
 use crate::model::{Filters, Model, Row, STATUSES, absolute_time, project_name};
 use crate::{strings, watch};
-use annotate_view::{AnnotateView, BackToList, LeaveAction};
+use annotate_view::{AnnotateView, BackToList, CancelRewrite, LeaveAction};
+use rewriting::RewriteJob;
 
 pub fn window_size() -> Size<Pixels> {
     size(px(1280.), px(820.))
@@ -99,6 +105,9 @@ pub struct FindingList {
     findings_failed: bool,
     dirs: Option<Dirs>,
     annotation: Option<(Entity<AnnotateView>, Subscription, Subscription)>,
+    backend: Option<Arc<dyn Backend>>,
+    rewrites: HashMap<String, RewriteJob>,
+    rewritten: HashSet<String>,
     _updates: Option<Task<()>>,
 }
 
@@ -118,6 +127,7 @@ impl FindingList {
                             view.flush_editor(cx);
                         });
                     }
+                    view.stop_all_rewrites(cx);
                 })
                 .ok();
             async {}
@@ -125,9 +135,13 @@ impl FindingList {
         .detach();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |view, cx| {
-                view.annotation.as_ref().is_none_or(|(annotation, _, _)| {
+                let may_close = view.annotation.as_ref().is_none_or(|(annotation, _, _)| {
                     annotation.update(cx, |view, cx| view.try_leave(LeaveAction::CloseWindow, cx))
-                })
+                });
+                if may_close {
+                    view.stop_all_rewrites(cx);
+                }
+                may_close
             })
             .unwrap_or(true)
         });
@@ -161,6 +175,9 @@ impl FindingList {
             Some(absolute_time(modified.into()))
         });
         let annotation = cx.new(|cx| AnnotateView::new(finding, store, saved_at, window, cx));
+        if let Some(job) = self.rewrites.get(id) {
+            annotation.update(cx, |view, cx| view.show_rewrite(job.started, cx));
+        }
         let back = cx.subscribe(&annotation, |view, annotation, _: &BackToList, cx| {
             if let Some(finding) = annotation.read(cx).saved_finding() {
                 view.model.replace(finding.clone());
@@ -168,10 +185,19 @@ impl FindingList {
             view.annotation = None;
             cx.notify();
         });
-        let rewrite = cx.subscribe(&annotation, |_, annotation, RequestRewrite(id), cx| {
-            annotation.update(cx, AnnotateView::note_rewrite_request);
-            cx.emit(RequestRewrite(id.clone()));
-        });
+        let rewrite = cx.subscribe_in(
+            &annotation,
+            window,
+            |view, _, RequestRewrite(id), window, cx| view.start_rewrite(id, window, cx),
+        );
+        cx.subscribe_in(
+            &annotation,
+            window,
+            |view, _, CancelRewrite(id), window, cx| {
+                view.cancel_rewrite(id, window, cx);
+            },
+        )
+        .detach();
         self.annotation = Some((annotation, back, rewrite));
         self.message = None;
         cx.notify();
@@ -195,7 +221,16 @@ impl FindingList {
                         };
                         view.inbox_failed = update.inbox_failed;
                         view.findings_failed = update.model.is_err();
-                        if let Ok(model) = update.model {
+                        if let Ok(mut model) = update.model {
+                            // 監視スレッドが保存前に読んだ一覧で、画面の状態を巻き戻さない。
+                            if let Some(dirs) = &view.dirs {
+                                let store = Findings::new(dirs);
+                                for id in &view.rewritten {
+                                    if let Ok(finding) = store.load(id) {
+                                        model.replace(finding);
+                                    }
+                                }
+                            }
                             view.model = model;
                             view.last_loaded = Some(update.loaded_at);
                         }
@@ -243,8 +278,26 @@ impl FindingList {
 
     #[cfg(feature = "capture")]
     pub fn example_annotation(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::example_detail(crate::examples::annotation(), true, window, cx)
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn example_rewrite(failed: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let view = Self::example_detail(crate::examples::rewrite(failed), false, window, cx);
+        if !failed && let Some((annotation, _, _)) = &view.annotation {
+            annotation.update(cx, |view, cx| view.show_sample_elapsed(12, cx));
+        }
+        view
+    }
+
+    #[cfg(feature = "capture")]
+    fn example_detail(
+        finding: ja_readability_core::finding::Finding,
+        first_round: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self::attach(window, cx);
-        let finding = crate::examples::annotation();
         let id = finding.id.clone();
         let mut view = Self {
             model: Model::new(vec![finding], Default::default()),
@@ -253,7 +306,7 @@ impl FindingList {
             ..Self::default()
         };
         view.open(&id, window, cx);
-        if let Some((annotation, _, _)) = &view.annotation {
+        if first_round && let Some((annotation, _, _)) = &view.annotation {
             // 見本は範囲の印と、次の版で返った答えが並ぶ版を開く。
             annotation.update(cx, |view, cx| view.switch_round(0, window, cx));
         }

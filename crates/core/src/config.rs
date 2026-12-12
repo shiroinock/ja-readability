@@ -14,6 +14,12 @@ pub const DEFAULT_MAX_TRANSCRIPT_BYTES: u64 = 20 * 1024 * 1024;
 #[serde(default)]
 pub struct Config {
     pub transcript: TranscriptConfig,
+    pub rewrite: RewriteConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct RewriteConfig {
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -59,6 +65,12 @@ mod tests {
     fn overrides_limit() {
         let c = Config::parse("[transcript]\nmax_bytes = 1000\n").unwrap();
         assert_eq!(c.transcript.max_bytes, 1000);
+    }
+
+    #[test]
+    fn overrides_rewrite_model() {
+        let c = Config::parse("[rewrite]\nmodel = 'example-model'\n").unwrap();
+        assert_eq!(c.rewrite.model.as_deref(), Some("example-model"));
     }
 
     #[test]

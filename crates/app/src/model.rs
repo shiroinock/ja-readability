@@ -89,8 +89,11 @@ impl Model {
                 let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
                     continue;
                 };
-                // id の形でない名前(Finder の複製や `._` の付随ファイル)は core も飛ばす。
+                // id の形でない名前(Finder の複製や `._` の付随ファイル)は飛ばす。
+                // core の `list` は名前の長さと位置で id を切るので、日本語を含む名前などで
+                // 落ちうる。そのときは 1 件ずつ読む道に落とす。
                 if !is_finding_id(id) {
+                    use_list = false;
                     continue;
                 }
                 if year_name != id[..4] {
@@ -319,6 +322,7 @@ mod tests {
         let year = dirs.findings().join("2026");
         fs::write(year.join("2026-01-01-0001 2.json"), b"{").unwrap();
         fs::write(year.join("._2026-01-01-0001.json"), b"\0").unwrap();
+        fs::write(year.join("2026-12-猫0001.json"), b"{}").unwrap();
         let model = Model::load(&dirs, SentTimes::new()).unwrap();
         assert_eq!(model.unreadable, 0);
         assert_eq!(model.counts().total, 1);

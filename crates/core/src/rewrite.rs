@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process};
 use serde_json::json;
 
 use crate::backend::{Backend, DEFAULT_REWRITE_TIMEOUT, PreviousRound, RewriteRequest};
@@ -13,6 +15,7 @@ use crate::finding::{Answer, AnswerStatus, Extra, Finding, Generated, Round, Sta
 use crate::proc::{CancelHandle, redact};
 
 const REWRITE_ERROR: &str = "rewriteError";
+const REWRITE_OWNER_PID: &str = "rewriteOwnerPid";
 
 pub fn rewrite_error(finding: &Finding) -> Option<&str> {
     finding.extra.get(REWRITE_ERROR)?.get("message")?.as_str()
@@ -25,6 +28,27 @@ pub fn rewrite_failed_at(finding: &Finding) -> Option<&str> {
 pub fn reset_rewrite(finding: &mut Finding, status: Status) {
     finding.status = status;
     finding.extra.remove(REWRITE_ERROR);
+    finding.extra.remove(REWRITE_OWNER_PID);
+}
+
+pub fn begin_rewrite(finding: &mut Finding, owner_pid: u32) {
+    reset_rewrite(finding, Status::Generating);
+    finding
+        .extra
+        .insert(REWRITE_OWNER_PID.into(), owner_pid.into());
+}
+
+pub fn rewrite_owner_pid(finding: &Finding) -> Option<u32> {
+    let raw = finding.extra.get(REWRITE_OWNER_PID)?.as_u64()?;
+    let pid = i32::try_from(raw).ok().and_then(Pid::from_raw)?;
+    Some(pid.as_raw_nonzero().get() as u32)
+}
+
+pub fn rewrite_owner_is_gone(finding: &Finding) -> bool {
+    // 持ち主の記録がない古い指摘と、存在を確かめられないプロセスは起動時に変更しない。
+    rewrite_owner_pid(finding)
+        .and_then(|pid| Pid::from_raw(pid as i32))
+        .is_some_and(|pid| test_kill_process(pid) == Err(Errno::SRCH))
 }
 
 pub struct RewriteContext<'a> {
@@ -158,7 +182,7 @@ fn normalize_answers(
 /// コメントと版を保ったまま失敗の状態を返す。`Findings::save` で保存できる。
 pub fn mark_failed(finding: &Finding, error: &dyn Display) -> Finding {
     let mut updated = finding.clone();
-    updated.status = Status::Failed;
+    reset_rewrite(&mut updated, Status::Failed);
     updated.extra.insert(
         REWRITE_ERROR.into(),
         json!({

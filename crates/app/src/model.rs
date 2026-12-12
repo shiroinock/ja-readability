@@ -6,7 +6,7 @@ use anyhow::Result;
 use chrono::{DateTime, Local};
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::finding::{Finding, Findings, Status};
-use ja_readability_core::rewrite::mark_failed;
+use ja_readability_core::rewrite::{mark_failed, rewrite_owner_is_gone};
 
 use crate::strings;
 
@@ -72,12 +72,18 @@ impl Model {
         let store = Findings::new(dirs);
         let model = Self::load(dirs, SentTimes::new())?;
         let mut result = Ok(());
-        for finding in model
+        for snapshot in model
             .findings
             .iter()
             .filter(|f| f.status == Status::Generating)
         {
-            if let Err(error) = store.save(&mark_failed(finding, &strings::REWRITE_INTERRUPTED)) {
+            let recovered = store.load(&snapshot.id).and_then(|finding| {
+                if finding.status == Status::Generating && rewrite_owner_is_gone(&finding) {
+                    store.save(&mark_failed(&finding, &strings::REWRITE_INTERRUPTED))?;
+                }
+                Ok(())
+            });
+            if let Err(error) = recovered {
                 result = Err(error);
             }
         }

@@ -96,6 +96,9 @@ impl AnnotateView {
             #[cfg(feature = "capture")]
             sample_elapsed: None,
         };
+        if DraftComment::relocated(&view.finding).is_some() {
+            view.save(cx, DraftComment::relocate_saved);
+        }
         view.restore_editor(window, cx);
         view
     }
@@ -157,11 +160,14 @@ impl AnnotateView {
         }
     }
 
-    pub(super) fn rewrite_save_failed(&mut self, running: bool, cx: &mut Context<Self>) {
-        if !running {
-            self.rewrite_started = None;
-        }
-        self.error = Some(strings::REWRITE_SAVE_FAILED);
+    pub(super) fn show_rewrite_notice(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.rewrite_started = None;
+        self.error = Some(message);
+        cx.notify();
+    }
+
+    pub(super) fn show_comment_save_failed(&mut self, cx: &mut Context<Self>) {
+        self.error = Some(strings::SAVE_FAILED);
         cx.notify();
     }
 
@@ -226,7 +232,12 @@ impl AnnotateView {
         cx.notify();
     }
 
-    fn select_range(&mut self, range: Range, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_range(
+        &mut self,
+        range: Range,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !annotate::can_comment(&self.finding, self.index)
             || annotate::quote(&self.round().text, &range).is_none()
             || self.draft_in_other_round().is_some()
@@ -376,10 +387,15 @@ impl AnnotateView {
         draft.body = text.to_owned();
         self.save(cx, |finding| {
             let original = find_draft_comment(finding, &draft).map(|comment| comment.body.as_str());
+            ensure!(
+                draft.comment_id.is_none() || original.is_some(),
+                strings::SAVE_FAILED
+            );
             if original.unwrap_or_default() == text {
                 DraftComment::clear(finding);
                 Ok(())
             } else {
+                draft.move_to_latest(finding);
                 draft.save(finding)
             }
         })
@@ -408,11 +424,8 @@ impl AnnotateView {
 
     fn submit(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let draft = self.editor.as_ref().map(|editor| editor.draft.clone());
-        let index = self.index;
         if let Some(draft) = draft
-            && self.save(cx, |finding| {
-                Self::write_comment(finding, index, &draft, text)
-            })
+            && self.save(cx, |finding| Self::write_comment(finding, draft, text))
         {
             let edited = self
                 .editor
@@ -424,7 +437,10 @@ impl AnnotateView {
                     .comments
                     .iter()
                     .position(|comment| &comment.id == id),
-                None => self.round().comments.len().checked_sub(1),
+                None if annotate::can_comment(&self.finding, self.index) => {
+                    self.round().comments.len().checked_sub(1)
+                }
+                None => None,
             };
             if let Some(index) = selected {
                 self.select_thread(index, cx);
@@ -436,19 +452,17 @@ impl AnnotateView {
         false
     }
 
-    fn write_comment(
-        finding: &mut Finding,
-        index: usize,
-        draft: &DraftComment,
-        text: &str,
-    ) -> Result<()> {
+    fn write_comment(finding: &mut Finding, mut draft: DraftComment, text: &str) -> Result<()> {
+        draft.move_to_latest(finding);
+        let index = finding
+            .rounds
+            .iter()
+            .position(|round| round.n == draft.round)
+            .context(strings::SAVE_FAILED)?;
         ensure!(
-            finding
-                .rounds
-                .get(index)
-                .is_some_and(|round| round.n == draft.round)
-                && (annotate::can_comment(finding, index)
-                    || DraftComment::restore(finding, index).is_some_and(|stored| {
+            annotate::can_comment(finding, index)
+                || (draft.comment_id.is_some()
+                    && DraftComment::restore(finding, index).is_some_and(|stored| {
                         stored.round == draft.round
                             && stored.comment_id == draft.comment_id
                             && stored.range == draft.range
@@ -685,7 +699,17 @@ impl Render for AnnotateView {
         let rewrite_enabled = self.ready_to_rewrite();
         let failed = self.finding.status == Status::Failed;
         let elapsed = self.elapsed();
+        let orphaned = self.finding.status == Status::Generating && elapsed.is_none();
         let other_draft = self.draft_in_other_round();
+        let unlocated_draft = DraftComment::stored(&self.finding).filter(|draft| {
+            draft.comment_id.is_none()
+                && self
+                    .finding
+                    .rounds
+                    .last()
+                    .is_some_and(|latest| latest.n != draft.round)
+                && DraftComment::relocated(&self.finding).is_none()
+        });
         let next = self.finding.rounds.get(self.index + 1);
         let comments_changed = changed_comments(round).next().is_some()
             || next.is_some_and(|next| changed_comments(next).next().is_some());
@@ -784,6 +808,20 @@ impl Render for AnnotateView {
                                         }),
                                     )),
                             )
+                    })
+                    .when(orphaned, |bar| {
+                        bar.child(
+                            div()
+                                .id("annotate-reset-rewrite")
+                                .debug_selector(|| "annotate-reset-rewrite".into())
+                                .child(
+                                    Button::new("reset-rewrite", strings::RESET_REWRITE).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            cx.emit(CancelRewrite(view.id().to_owned()))
+                                        }),
+                                    ),
+                                ),
+                        )
                     })
                     .when_some(rewrite_hint, |bar, hint| {
                         bar.child(Text::new(hint).size(TextSize::Small).muted())
@@ -903,13 +941,30 @@ impl Render for AnnotateView {
                                         .muted(),
                                 )
                             })
-                            .when_some(other_draft, |panel, n| {
+                            .when_some(unlocated_draft.as_ref(), |panel, draft| {
                                 panel.child(
-                                    Text::new(strings::comment_draft_in_round(n))
-                                        .size(TextSize::Small)
-                                        .muted(),
+                                    div()
+                                        .id("draft-range-missing")
+                                        .debug_selector(|| "draft-range-missing".into())
+                                        .child(
+                                            Text::new(strings::comment_draft_range_missing(
+                                                draft.round,
+                                            ))
+                                            .size(TextSize::Small)
+                                            .muted(),
+                                        ),
                                 )
                             })
+                            .when_some(
+                                other_draft.filter(|_| unlocated_draft.is_none()),
+                                |panel, n| {
+                                    panel.child(
+                                        Text::new(strings::comment_draft_in_round(n))
+                                            .size(TextSize::Small)
+                                            .muted(),
+                                    )
+                                },
+                            )
                             .when(can_comment && other_draft.is_none(), |panel| {
                                 panel.child(
                                     Text::new(strings::SELECT_RANGE)

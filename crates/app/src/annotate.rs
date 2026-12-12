@@ -137,6 +137,42 @@ impl DraftComment {
         }
     }
 
+    pub fn move_to_latest(&mut self, finding: &Finding) {
+        let Some(target) = finding.rounds.last() else {
+            return;
+        };
+        if self.comment_id.is_some() || self.round == target.n {
+            return;
+        }
+        let relocated = finding
+            .rounds
+            .iter()
+            .find(|round| round.n == self.round)
+            .and_then(|source| quote(&source.text, &self.range))
+            .and_then(|quote| resolve(&target.text, &self.range, &quote));
+        if let Some(range) = relocated {
+            self.round = target.n;
+            self.range = Range {
+                start: range.start,
+                end: range.end,
+            };
+        }
+    }
+
+    pub fn relocate_saved(finding: &mut Finding) -> Result<()> {
+        if let Some(draft) = Self::relocated(finding) {
+            draft.save(finding)?;
+        }
+        Ok(())
+    }
+
+    pub fn relocated(finding: &Finding) -> Option<Self> {
+        let mut draft = Self::stored(finding)?;
+        let from = draft.round;
+        draft.move_to_latest(finding);
+        (draft.round != from).then_some(draft)
+    }
+
     pub fn save(&self, finding: &mut Finding) -> Result<()> {
         finding
             .extra

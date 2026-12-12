@@ -9,9 +9,13 @@ use ja_readability_core::config::Config;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::finding::{Finding, Findings, Round, Status};
 use ja_readability_core::proc::{CancelGuard, CancelHandle};
-use ja_readability_core::rewrite::{RewriteContext, mark_failed, request_rewrite, reset_rewrite};
+use ja_readability_core::rewrite::{
+    RewriteContext, begin_rewrite, mark_failed, request_rewrite, reset_rewrite,
+    rewrite_owner_is_gone, rewrite_owner_pid,
+};
 
 use super::{AnnotateView, FindingList};
+use crate::annotate::DraftComment;
 use crate::strings;
 
 const CHANGED_COMMENTS: &str = "changedComments";
@@ -64,7 +68,7 @@ impl FindingList {
             {
                 return Ok(None);
             }
-            reset_rewrite(&mut finding, Status::Generating);
+            begin_rewrite(&mut finding, std::process::id());
             store.save(&finding)?;
             Ok(Some(finding))
         })();
@@ -91,10 +95,7 @@ impl FindingList {
                 let result = (|| {
                     let config = Config::load(&dirs)?;
                     let mut context = RewriteContext::new(&dirs);
-                    context.model = config
-                        .rewrite
-                        .model
-                        .or_else(|| input.session.as_ref()?.model.clone());
+                    context.model = config.rewrite.model;
                     context.cancel = request_cancel;
                     request_rewrite(&input, backend.as_ref(), context)
                 })();
@@ -153,17 +154,15 @@ impl FindingList {
     fn finish_rewrite(
         &mut self,
         snapshot: &Finding,
-        mut result: Result<Finding>,
+        result: Result<Finding>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = &snapshot.id;
-        if let Some(annotation) = self.open_annotation(id, cx)
-            && !annotation.update(cx, |view, cx| view.flush_editor(cx))
-            && result.is_ok()
-        {
-            result = Err(anyhow::anyhow!(strings::SAVE_FAILED));
-        }
+        let annotation = self.open_annotation(id, cx);
+        let flushed = annotation
+            .as_ref()
+            .is_none_or(|view| view.update(cx, |view, cx| view.flush_editor(cx)));
         let saved = self.update_rewrite(id, |finding| {
             let result = result.and_then(|generated| append_round(finding, snapshot, generated));
             if let Err(error) = result {
@@ -172,8 +171,12 @@ impl FindingList {
         });
         match saved {
             Ok(finding) => {
-                let select_latest = finding.status == Status::Draft;
+                // 入力を保存できなかったときは、入力欄を開いたまま生成結果を保存する。
+                let select_latest = finding.status == Status::Draft && flushed;
                 self.publish_rewrite(finding, select_latest, window, cx);
+                if !flushed && let Some(annotation) = annotation {
+                    annotation.update(cx, AnnotateView::show_comment_save_failed);
+                }
             }
             Err(error) => self.rewrite_save_failed(id, &error, cx),
         }
@@ -184,6 +187,7 @@ impl FindingList {
             annotation.update(cx, |view, cx| view.flush_editor(cx));
         }
         let Some(result) = self.stop_rewrite(id) else {
+            self.reset_orphaned_rewrite(id, window, cx);
             return;
         };
         match result {
@@ -202,13 +206,39 @@ impl FindingList {
     }
 
     fn stop_rewrite(&mut self, id: &str) -> Option<Result<Finding>> {
-        self.rewrites.get(id)?.cancel.cancel();
+        let job = self.rewrites.remove(id)?;
+        job.cancel.cancel();
         // 窓を閉じる操作もユーザーによる中止なので、失敗ではなく下書きに戻す。
-        let saved = self.update_rewrite(id, |finding| reset_rewrite(finding, Status::Draft));
-        if saved.is_ok() {
-            self.rewrites.remove(id);
+        Some(self.update_rewrite(id, |finding| reset_rewrite(finding, Status::Draft)))
+    }
+
+    fn reset_orphaned_rewrite(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dirs) = &self.dirs else { return };
+        let store = Findings::new(dirs);
+        let reset = (|| -> Result<Option<Finding>> {
+            let mut finding = store.load(id)?;
+            if finding.status == Status::Generating {
+                if rewrite_owner_pid(&finding).is_some_and(|pid| pid != std::process::id())
+                    && !rewrite_owner_is_gone(&finding)
+                {
+                    return Ok(None);
+                }
+                reset_rewrite(&mut finding, Status::Draft);
+                store.save(&finding)?;
+            }
+            Ok(Some(finding))
+        })();
+        match reset {
+            Ok(Some(finding)) => self.publish_rewrite(finding, false, window, cx),
+            Ok(None) => {
+                if let Some(annotation) = self.open_annotation(id, cx) {
+                    annotation.update(cx, |view, cx| {
+                        view.show_rewrite_notice(strings::REWRITE_ACTIVE_ELSEWHERE, cx);
+                    });
+                }
+            }
+            Err(error) => self.rewrite_save_failed(id, &error, cx),
         }
-        Some(saved)
     }
 
     fn update_rewrite(&self, id: &str, change: impl FnOnce(&mut Finding)) -> Result<Finding> {
@@ -216,7 +246,8 @@ impl FindingList {
         let mut finding = store.load(id)?;
         // 別の操作が状態を変えていた場合は、新しい状態を保つ。
         ensure!(
-            finding.status == Status::Generating,
+            finding.status == Status::Generating
+                && rewrite_owner_pid(&finding) == Some(std::process::id()),
             "{}",
             strings::REWRITE_SOURCE_CHANGED
         );
@@ -245,8 +276,9 @@ impl FindingList {
     fn rewrite_save_failed(&mut self, id: &str, error: &anyhow::Error, cx: &mut Context<Self>) {
         eprintln!("jr: {error:#}");
         if let Some(annotation) = self.open_annotation(id, cx) {
-            let running = self.rewrites.contains_key(id);
-            annotation.update(cx, |view, cx| view.rewrite_save_failed(running, cx));
+            annotation.update(cx, |view, cx| {
+                view.show_rewrite_notice(strings::REWRITE_SAVE_FAILED, cx);
+            });
         }
         self.message = Some(strings::REWRITE_SAVE_FAILED.into());
         cx.notify();
@@ -288,6 +320,7 @@ fn append_round(finding: &mut Finding, snapshot: &Finding, mut generated: Findin
             .insert(CHANGED_COMMENTS.into(), serde_json::json!(changed));
     }
     finding.rounds.push(round);
+    DraftComment::relocate_saved(finding)?;
     reset_rewrite(finding, Status::Draft);
     Ok(())
 }
@@ -304,6 +337,7 @@ pub(super) fn changed_comments(round: &Round) -> impl Iterator<Item = &str> {
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
@@ -311,7 +345,6 @@ mod tests {
     use lievre_gpui::core::theme::Mode;
 
     use super::*;
-    use crate::annotate::DraftComment;
     use crate::app::{RequestRewrite, load_theme, window_size};
     use crate::examples::{annotation, temporary_dirs};
     use crate::model::Model;
@@ -361,14 +394,35 @@ mod tests {
 
     impl Fixture {
         fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+            Self::open_with_model(cx, Some("example-model"))
+        }
+
+        fn open_with_model<'a>(
+            cx: &'a mut TestAppContext,
+            model: Option<&str>,
+        ) -> (Self, &'a mut VisualTestContext) {
             cx.background_executor.allow_parking();
             let temp = tempfile::tempdir().unwrap();
             let dirs = temporary_dirs(temp.path());
-            std::fs::create_dir_all(&dirs.config).unwrap();
-            std::fs::write(dirs.config_file(), "[rewrite]\nmodel = 'example-model'\n").unwrap();
+            if let Some(model) = model {
+                std::fs::create_dir_all(&dirs.config).unwrap();
+                std::fs::write(
+                    dirs.config_file(),
+                    format!("[rewrite]\nmodel = '{model}'\n"),
+                )
+                .unwrap();
+            }
             let store = Findings::new(&dirs);
             let mut finding = annotation();
             finding.rounds.truncate(1);
+            finding.session = Some(ja_readability_core::finding::Session {
+                session_id: "example-session".into(),
+                message_uuid: "example-response".into(),
+                transcript: None,
+                claude_version: None,
+                model: Some("example-original-model".into()),
+                extra: Default::default(),
+            });
             store.save(&finding).unwrap();
             let (send, requests) = mpsc::channel();
             cx.update(|cx| load_theme(cx, Mode::Paper));
@@ -402,9 +456,14 @@ mod tests {
         fn request(&self, cx: &mut VisualTestContext) -> Received {
             click(cx, "annotate-rewrite");
             let received = self.requests.recv_timeout(WAIT).unwrap();
-            assert_eq!(self.finding().status, Status::Generating);
-            assert_eq!(received.request.model.as_deref(), Some("example-model"));
+            let saved = self.finding();
+            assert_eq!(saved.status, Status::Generating);
+            assert_eq!(rewrite_owner_pid(&saved), Some(std::process::id()));
             received
+        }
+
+        fn annotation(&self, cx: &mut VisualTestContext) -> Entity<AnnotateView> {
+            cx.read(|cx| self.root.read(cx).annotation.as_ref().unwrap().0.clone())
         }
 
         fn wait_for_status(&self, cx: &mut VisualTestContext, status: Status) -> Finding {
@@ -457,6 +516,7 @@ mod tests {
         fixture.store.save(&current).unwrap();
 
         let request = fixture.request(cx);
+        assert_eq!(request.request.model.as_deref(), Some("example-model"));
         let annotation = cx.read(|cx| fixture.root.read(cx).annotation.as_ref().unwrap().0.clone());
         click(cx, "annotate-rewrite");
         cx.update(|_, cx| annotation.update(cx, |_, cx| cx.emit(RequestRewrite(ID.into()))));
@@ -560,6 +620,131 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cancellation_clears_the_job_even_when_saving_fails(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open(cx);
+        let request = fixture.request(cx);
+        let folder = temporary_dirs(fixture._temp.path()).findings().join("2026");
+        let permissions = folder.metadata().unwrap().permissions();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        click(cx, "annotate-stop");
+        std::fs::set_permissions(&folder, permissions).unwrap();
+
+        request.stopped.recv_timeout(WAIT).unwrap();
+        assert!(cx.read(|cx| fixture.root.read(cx).rewrites.is_empty()));
+        assert_eq!(fixture.finding().status, Status::Generating);
+        assert!(cx.debug_bounds("annotate-stop").is_none());
+        click(cx, "annotate-reset-rewrite");
+        let saved = fixture.finding();
+        assert_eq!(saved.status, Status::Draft);
+        assert!(rewrite_owner_pid(&saved).is_none());
+    }
+
+    #[gpui::test]
+    fn it_can_reset_a_legacy_generating_finding_without_a_job(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open(cx);
+        click(cx, "annotate-back");
+        let mut finding = fixture.finding();
+        finding.status = Status::Generating;
+        fixture.store.save(&finding).unwrap();
+        click(cx, "finding-2026-01-01-0042");
+        click(cx, "annotate-reset-rewrite");
+        assert_eq!(fixture.finding().status, Status::Draft);
+    }
+
+    #[gpui::test]
+    fn no_model_is_requested_without_a_setting(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open_with_model(cx, None);
+        let request = fixture.request(cx);
+        assert!(request.request.model.is_none());
+        reply_success(request);
+        fixture.wait_for_status(cx, Status::Draft);
+    }
+
+    #[gpui::test]
+    fn a_new_comment_draft_follows_the_relocated_range(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open(cx);
+        let request = fixture.request(cx);
+        let annotation = fixture.annotation(cx);
+        let start = fixture.finding().rounds[0].text.find("parseDate").unwrap();
+        let range = ja_readability_core::finding::Range {
+            start,
+            end: start + "parseDate".len(),
+        };
+        cx.update(|window, cx| {
+            annotation.update(cx, |view, cx| view.select_range(range.clone(), window, cx))
+        });
+        cx.simulate_input("入力の例を補ってください。");
+        reply_success(request);
+        let saved = fixture.wait_for_status(cx, Status::Draft);
+        let draft = DraftComment::restore(&saved, 1).unwrap();
+        assert_eq!(draft.body, "入力の例を補ってください。");
+        assert_eq!(draft.round, 2);
+        assert_ne!(draft.range, range);
+        assert_eq!(
+            &saved.rounds[1].text[draft.range.start..draft.range.end],
+            "parseDate"
+        );
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
+        draw(cx);
+        let submitted = fixture.finding();
+        assert_eq!(submitted.rounds[1].comments[0].body, draft.body);
+        assert!(DraftComment::stored(&submitted).is_none());
+    }
+
+    #[gpui::test]
+    fn a_new_draft_without_a_matching_range_is_preserved_and_reported(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open(cx);
+        let request = fixture.request(cx);
+        let annotation = fixture.annotation(cx);
+        let range = fixture.finding().rounds[0].comments[2].range.clone();
+        cx.update(|window, cx| {
+            annotation.update(cx, |view, cx| view.select_range(range.clone(), window, cx))
+        });
+        cx.simulate_input("元の処理名を示してください。");
+        reply_success(request);
+        let saved = fixture.wait_for_status(cx, Status::Draft);
+        let draft = DraftComment::restore(&saved, 0).unwrap();
+        assert_eq!(draft.range, range);
+        assert_eq!(draft.body, "元の処理名を示してください。");
+        assert!(DraftComment::restore(&saved, 1).is_none());
+        assert!(cx.debug_bounds("draft-range-missing").is_some());
+    }
+
+    #[gpui::test]
+    fn a_comment_flush_failure_still_saves_the_generated_round(cx: &mut TestAppContext) {
+        let (fixture, cx) = Fixture::open(cx);
+        let request = fixture.request(cx);
+        click(cx, "edit-c1");
+        let mut finding = fixture.finding();
+        finding.rounds[0]
+            .comments
+            .retain(|comment| comment.id != "c1");
+        fixture.store.save(&finding).unwrap();
+        cx.simulate_input("追記する入力例");
+        reply_success(request);
+        let saved = fixture.wait_for_status(cx, Status::Draft);
+        assert_eq!(saved.rounds[1].n, 2);
+        assert!(rewrite_error(&saved).is_none());
+        assert!(cx.read(|cx| {
+            fixture
+                .root
+                .read(cx)
+                .annotation
+                .as_ref()
+                .unwrap()
+                .0
+                .read(cx)
+                .round()
+                .n
+                == 1
+        }));
+    }
+
+    #[gpui::test]
     fn an_unsubmitted_comment_survives_the_automatic_round_switch(cx: &mut TestAppContext) {
         let (fixture, cx) = Fixture::open(cx);
         let request = fixture.request(cx);
@@ -595,8 +780,17 @@ mod tests {
         let dirs: Dirs = temporary_dirs(temp.path());
         let store = Findings::new(&dirs);
         let mut finding = annotation();
-        finding.status = Status::Generating;
+        // macOS と Linux の PID 上限を超える値。
+        begin_rewrite(&mut finding, i32::MAX as u32);
         store.save(&finding).unwrap();
+        let mut live = finding.clone();
+        live.id = "2026-01-01-0043".into();
+        begin_rewrite(&mut live, std::process::id());
+        store.save(&live).unwrap();
+        let mut legacy = finding.clone();
+        legacy.id = "2026-01-01-0044".into();
+        reset_rewrite(&mut legacy, Status::Generating);
+        store.save(&legacy).unwrap();
         let updates = crate::watch::start(dirs).unwrap();
         let deadline = Instant::now() + WAIT;
         let update = loop {
@@ -612,6 +806,9 @@ mod tests {
         );
         let recovered = store.load(ID).unwrap();
         assert_eq!(recovered.status, Status::Failed);
+        assert!(rewrite_owner_pid(&recovered).is_none());
+        assert_eq!(store.load(&live.id).unwrap(), live);
+        assert_eq!(store.load(&legacy.id).unwrap(), legacy);
         assert_eq!(recovered.rounds, finding.rounds);
         assert_eq!(
             rewrite_error(&recovered),

@@ -36,7 +36,7 @@ Orca のチャットの中身も Claude Code なので、同じ入口が使え�
 アプリは実際に `claude` を呼び、毎回元の会話から分岐して直し案を作ります。
 直し案の作成にはトークンを使い、分岐した会話は保存しません。
 モデルは設定ファイルの `[rewrite]` の `model` で指定できます。
-省略すると元の会話のモデルを使い、モデルが記録されていない場合は Claude Code の既定値を使います。
+省略すると Claude Code の既定のモデルを使います。
 
 Claude Code 2.1.346 で、`--setting-sources user` を指定すると元のプロジェクトで起動しても、
 プロジェクトとローカルの設定の `UserPromptSubmit`・`SessionStart` フックが動かず、

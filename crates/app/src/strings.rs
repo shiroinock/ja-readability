@@ -39,6 +39,8 @@ pub const REWRITE_CONDITION: &str = "直し案の作成にはコメントが 1 �
 pub const PAST_ROUND_READ_ONLY: &str = "過去の版にはコメントできません";
 pub const REWRITING: &str = "直し案を作っています…";
 pub const STOP_REWRITE: &str = "中止";
+pub const RESET_REWRITE: &str = "下書きに戻す";
+pub const REWRITE_ACTIVE_ELSEWHERE: &str = "別のアプリが直し案を作っています";
 pub const RETRY_REWRITE: &str = "もう一度";
 pub const REWRITE_FAILED: &str = "直し案を作れませんでした";
 pub const REWRITE_SAVE_FAILED: &str = "直し案の作成状態を保存できません";
@@ -62,6 +64,10 @@ pub fn comments_deleted_after_request(count: usize) -> String {
 
 pub fn comment_draft_in_round(n: u32) -> String {
     format!("版 {n} に書きかけのコメントがあります")
+}
+
+pub fn comment_draft_range_missing(n: u32) -> String {
+    format!("最新の版で範囲が見つからないため、書きかけのコメントを版 {n} に残しました")
 }
 pub const BACK_WITHOUT_SAVING: &str = "もう一度「一覧へ戻る」を押すと保存せずに戻ります";
 pub const CLOSE_WITHOUT_SAVING: &str = "もう一度窓を閉じると保存せずに終了します";

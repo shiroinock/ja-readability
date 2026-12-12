@@ -1,0 +1,158 @@
+//! 指摘から直し案を頼み、新しい版として反映する。
+
+use std::fmt::Display;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+
+use crate::backend::{Backend, DEFAULT_REWRITE_TIMEOUT, PreviousRound, RewriteRequest};
+use crate::dirs::Dirs;
+use crate::finding::{Answer, AnswerStatus, Extra, Finding, Generated, Round, Status};
+use crate::proc::{CancelHandle, redact};
+
+const REWRITE_ERROR: &str = "rewriteError";
+
+pub struct RewriteContext<'a> {
+    pub dirs: &'a Dirs,
+    pub rules: Option<String>,
+    pub model: Option<String>,
+    pub timeout: Duration,
+    pub cancel: CancelHandle,
+}
+
+impl<'a> RewriteContext<'a> {
+    pub fn new(dirs: &'a Dirs) -> Self {
+        Self {
+            dirs,
+            rules: None,
+            model: None,
+            timeout: DEFAULT_REWRITE_TIMEOUT,
+            cancel: CancelHandle::default(),
+        }
+    }
+}
+
+/// 入力の指摘を保ち、成功時に編集できる下書きを返す。保存は呼び出し側で行う。
+pub fn request_rewrite(
+    finding: &Finding,
+    backend: &dyn Backend,
+    cx: RewriteContext<'_>,
+) -> Result<Finding> {
+    let (last, previous) = finding.rounds.split_last().context("指摘に版が無い")?;
+    ensure!(!last.comments.is_empty(), "直し案を頼むにはコメントが要る");
+    let n = last.n.checked_add(1).context("版の番号が上限に達した")?;
+    let session = finding.session.as_ref();
+    let request = RewriteRequest {
+        text: last.text.clone(),
+        message_uuid: session.map(|session| session.message_uuid.clone()),
+        comments: last.comments.clone(),
+        previous_rounds: previous
+            .iter()
+            .zip(finding.rounds.iter().skip(1))
+            .map(|(round, next)| PreviousRound {
+                n: round.n,
+                text: round.text.clone(),
+                comments: round.comments.clone(),
+                answers: next
+                    .generated
+                    .as_ref()
+                    .map_or_else(Vec::new, |generated| generated.answers.clone()),
+            })
+            .collect(),
+        rules: cx.rules,
+        session: session.map(|session| session.session_id.clone()),
+        cwd: finding.project.cwd.as_deref().map(PathBuf::from),
+        transcript: session
+            .and_then(|session| session.transcript.as_deref())
+            .map(|path| cx.dirs.resolve(path)),
+        model: cx.model,
+        timeout: cx.timeout,
+        cancel: cx.cancel,
+        original: finding.original.clone(),
+    };
+    let mut result = backend.rewrite(&request)?;
+    normalize_answers(&last.comments, &mut result.answers, &mut result.warnings);
+    let mut extra = Extra::new();
+    if !result.changes.is_empty() {
+        extra.insert("changes".into(), json!(result.changes));
+    }
+    if !result.warnings.is_empty() {
+        extra.insert("warnings".into(), json!(result.warnings));
+    }
+    let unknowns = result
+        .answers
+        .iter()
+        .filter(|answer| answer.status == AnswerStatus::Unknown)
+        .map(|answer| answer.comment.clone())
+        .collect();
+    let mut updated = finding.clone();
+    updated.status = Status::Draft;
+    updated.extra.remove(REWRITE_ERROR);
+    let fork = session
+        .filter(|_| result.forked)
+        .map(|session| json!({ "from": session.session_id, "persisted": false }));
+    updated.rounds.push(Round {
+        n,
+        text: result.text,
+        comments: Vec::new(),
+        generated: Some(Generated {
+            at: chrono::Local::now().to_rfc3339(),
+            backend: "claude-cli".into(),
+            model: result.model,
+            fork,
+            answers: result.answers,
+            unknowns,
+            cost_usd: result.cost_usd,
+            extra,
+        }),
+        extra: Extra::new(),
+    });
+    Ok(updated)
+}
+
+/// コメントごとに答えを 1 つにそろえる。答えの無いコメントは `unknown` で埋め、
+/// 存在しないコメントへの答えと、同じコメントへの 2 つ目以降の答えは捨てる。
+fn normalize_answers(
+    comments: &[crate::finding::Comment],
+    answers: &mut Vec<Answer>,
+    warnings: &mut Vec<String>,
+) {
+    let before = answers.len();
+    let mut seen = std::collections::HashSet::new();
+    answers.retain(|answer| {
+        comments.iter().any(|comment| comment.id == answer.comment)
+            && seen.insert(answer.comment.clone())
+    });
+    if answers.len() != before {
+        warnings.push("対応しないコメントへの答えか、重複した答えを捨てた".into());
+    }
+    for comment in comments {
+        if !seen.contains(&comment.id) {
+            warnings.push(format!(
+                "コメント {} への答えが返らなかったので、要確認にした",
+                comment.id
+            ));
+            answers.push(Answer {
+                comment: comment.id.clone(),
+                status: AnswerStatus::Unknown,
+                reply: "Claude から答えが返らなかった。もう一度頼むか、コメントを書き直す。".into(),
+            });
+        }
+    }
+}
+
+/// コメントと版を保ったまま失敗の状態を返す。`Findings::save` で保存できる。
+pub fn mark_failed(finding: &Finding, error: &dyn Display) -> Finding {
+    let mut updated = finding.clone();
+    updated.status = Status::Failed;
+    updated.extra.insert(
+        REWRITE_ERROR.into(),
+        json!({
+            "at": chrono::Local::now().to_rfc3339(),
+            "message": redact(&error.to_string()),
+        }),
+    );
+    updated
+}

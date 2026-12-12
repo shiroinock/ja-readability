@@ -25,6 +25,12 @@ use crate::strings;
 
 pub(super) struct BackToList;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeaveAction {
+    BackToList,
+    CloseWindow,
+}
+
 pub(super) struct AnnotateView {
     finding: Finding,
     store: Option<Findings>,
@@ -36,7 +42,10 @@ pub(super) struct AnnotateView {
     pending_delete: Option<String>,
     thread_scroll: ScrollHandle,
     saved_at: Option<String>,
+    saved_changes: bool,
     error: Option<&'static str>,
+    unsaved_leave: Option<LeaveAction>,
+    rewrite_requested: bool,
 }
 
 struct Editor {
@@ -78,14 +87,26 @@ impl AnnotateView {
             pending_delete: None,
             thread_scroll: ScrollHandle::new(),
             saved_at,
+            saved_changes: false,
             error: None,
+            unsaved_leave: None,
+            rewrite_requested: false,
         };
         view.restore_editor(window, cx);
         view
     }
 
-    pub(super) fn finding(&self) -> &Finding {
-        &self.finding
+    pub(super) fn saved_finding(&self) -> Option<&Finding> {
+        self.saved_changes.then_some(&self.finding)
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.finding.id
+    }
+
+    pub(super) fn note_rewrite_request(&mut self, cx: &mut Context<Self>) {
+        self.rewrite_requested = true;
+        cx.notify();
     }
 
     fn round(&self) -> &Round {
@@ -151,11 +172,12 @@ impl AnnotateView {
         {
             return;
         }
-        if let Some(editor) = &self.editor {
-            // 一つの指摘に保存する入力欄は一つ。入力中の下書きがあれば引用を保つ。
-            if editor.draft.comment_id.is_some() || !editor.composer.read(cx).text(cx).is_empty() {
-                return;
-            }
+        // 一つの指摘に保存する入力欄は一つ。入力中の下書きがあれば引用を保つ。
+        if self.editor.as_ref().is_some_and(|editor| {
+            editor.draft.comment_id.is_some() || !editor.composer.read(cx).text(cx).is_empty()
+        }) || !self.flush_editor(cx)
+        {
+            return;
         }
         self.selected = None;
         self.prose
@@ -163,7 +185,7 @@ impl AnnotateView {
         let draft = DraftComment {
             range,
             body: String::new(),
-            round: Some(self.round().n),
+            round: self.round().n,
             comment_id: None,
         };
         self.open_editor(draft, window, cx);
@@ -189,7 +211,7 @@ impl AnnotateView {
         let draft = DraftComment {
             range: comment.range.clone(),
             body: comment.body.clone(),
-            round: Some(self.round().n),
+            round: self.round().n,
             comment_id: Some(comment.id.clone()),
         };
         self.select_thread(index, cx);
@@ -236,19 +258,17 @@ impl AnnotateView {
                             });
                         }
                     }
-                    ComposerEvent::Cancel => {
-                        view.editor = None;
-                        let mut finding = view.finding.clone();
-                        DraftComment::clear(&mut finding);
-                        if !view.save(finding, cx) {
-                            view.restore_editor(window, cx);
-                        } else {
-                            view.prose.read(cx).focus_handle(cx).focus(window, cx);
-                        }
-                        cx.notify();
-                    }
+                    ComposerEvent::Cancel => view.cancel_editor(window, cx),
                     ComposerEvent::DiscardRequested => {
-                        composer.update(cx, |composer, cx| composer.flush_draft(cx))
+                        let unchanged = view.editor.as_ref().is_some_and(|editor| {
+                            view.original_comment_body(&editor.draft)
+                                == Some(composer.read(cx).text(cx))
+                        });
+                        if unchanged {
+                            view.cancel_editor(window, cx);
+                        } else {
+                            composer.update(cx, |composer, cx| composer.flush_draft(cx));
+                        }
                     }
                 },
             );
@@ -262,6 +282,27 @@ impl AnnotateView {
         cx.notify();
     }
 
+    fn cancel_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor = None;
+        let mut finding = self.finding.clone();
+        DraftComment::clear(&mut finding);
+        if !self.save(finding, cx) {
+            self.restore_editor(window, cx);
+        } else {
+            self.prose.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn original_comment_body(&self, draft: &DraftComment) -> Option<&str> {
+        let id = draft.comment_id.as_ref()?;
+        self.round()
+            .comments
+            .iter()
+            .find(|comment| &comment.id == id)
+            .map(|comment| comment.body.as_str())
+    }
+
     fn save_draft(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let Some(editor) = &self.editor else {
             return true;
@@ -269,7 +310,7 @@ impl AnnotateView {
         let mut draft = editor.draft.clone();
         draft.body = text.to_owned();
         let mut finding = self.finding.clone();
-        let result = if draft.comment_id.is_none() && text.is_empty() {
+        let result = if self.original_comment_body(&draft).unwrap_or_default() == text {
             DraftComment::clear(&mut finding);
             Ok(())
         } else {
@@ -278,7 +319,7 @@ impl AnnotateView {
         result.is_ok() && self.save(finding, cx)
     }
 
-    pub(super) fn flush_editor(&mut self, cx: &mut Context<Self>) -> bool {
+    fn flush_editor(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(editor) = &self.editor else {
             return true;
         };
@@ -288,6 +329,15 @@ impl AnnotateView {
             .update(cx, |composer, cx| composer.flush_draft(cx));
         // Changed は後で届くので、画面を閉じる前には直接保存の結果も確かめる。
         self.save_draft(&text, cx)
+    }
+
+    pub(super) fn try_leave(&mut self, action: LeaveAction, cx: &mut Context<Self>) -> bool {
+        if self.flush_editor(cx) || self.unsaved_leave == Some(action) {
+            return true;
+        }
+        self.unsaved_leave = Some(action);
+        cx.notify();
+        false
     }
 
     fn submit(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
@@ -375,6 +425,10 @@ impl AnnotateView {
 
     fn save(&mut self, finding: Finding, cx: &mut Context<Self>) -> bool {
         if finding == self.finding {
+            if self.unsaved_leave.take().is_some() {
+                self.error = None;
+                cx.notify();
+            }
             return true;
         }
         if let Some(store) = &self.store
@@ -386,7 +440,9 @@ impl AnnotateView {
         }
         self.finding = finding;
         self.saved_at = Some(absolute_time(Local::now()));
+        self.saved_changes = true;
         self.error = None;
+        self.unsaved_leave = None;
         cx.notify();
         true
     }
@@ -503,6 +559,16 @@ impl Render for AnnotateView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
         let round = self.round();
+        let can_comment = annotate::can_comment(&self.finding, self.index);
+        let past_round = self.index + 1 < self.finding.rounds.len();
+        let rewrite_enabled = can_comment && !round.comments.is_empty();
+        let rewrite_hint = if past_round {
+            Some(strings::PAST_ROUND_READ_ONLY)
+        } else if can_comment && !rewrite_enabled {
+            Some(strings::REWRITE_CONDITION)
+        } else {
+            None
+        };
         let tabs = (self.finding.rounds.len() > 1).then(|| {
             let labels = self
                 .finding
@@ -524,6 +590,16 @@ impl Render for AnnotateView {
             )));
         if let Some(error) = self.error {
             status = status.start(StatusItem::badge(error, Tone::Danger));
+        }
+        if let Some(action) = self.unsaved_leave {
+            let hint = match action {
+                LeaveAction::BackToList => strings::BACK_WITHOUT_SAVING,
+                LeaveAction::CloseWindow => strings::CLOSE_WITHOUT_SAVING,
+            };
+            status = status.start(StatusItem::text(hint));
+        }
+        if self.rewrite_requested {
+            status = status.start(StatusItem::text(strings::REWRITE_REQUESTED));
         }
         div()
             .size_full()
@@ -549,27 +625,32 @@ impl Render for AnnotateView {
                             .debug_selector(|| "annotate-back".into())
                             .child(Button::new("back", strings::BACK_TO_LIST).on_click(
                                 cx.listener(|view, _, _, cx| {
-                                    if view.flush_editor(cx) {
+                                    if view.try_leave(LeaveAction::BackToList, cx) {
                                         cx.emit(BackToList);
                                     }
                                 }),
                             )),
                     )
-                    .child(Text::new(strings::finding_id(&self.finding.id)).muted())
+                    .child(Text::new(strings::finding_id(self.id())).muted())
                     .child(div().flex_1())
-                    .child(
-                        Text::new(strings::REWRITE_CONDITION)
-                            .size(TextSize::Small)
-                            .muted(),
-                    )
-                    .child(
-                        Button::new("rewrite", strings::REQUEST_REWRITE)
-                            .variant(Variant::Primary)
-                            .disabled(true)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                cx.emit(RequestRewrite(view.finding.id.clone()))
-                            })),
-                    ),
+                    .when_some(rewrite_hint, |bar, hint| {
+                        bar.child(Text::new(hint).size(TextSize::Small).muted())
+                    })
+                    .when(can_comment, |bar| {
+                        bar.child(
+                            div()
+                                .id("annotate-rewrite")
+                                .debug_selector(|| "annotate-rewrite".into())
+                                .child(
+                                    Button::new("rewrite", strings::REQUEST_REWRITE)
+                                        .variant(Variant::Primary)
+                                        .disabled(!rewrite_enabled)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            cx.emit(RequestRewrite(view.finding.id.clone()))
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -606,7 +687,7 @@ impl Render for AnnotateView {
                                     ),
                             )
                             .children(tabs)
-                            .when(annotate::can_comment(&self.finding, self.index), |panel| {
+                            .when(can_comment, |panel| {
                                 panel.child(
                                     Text::new(strings::SELECT_RANGE)
                                         .size(TextSize::Small)
@@ -738,11 +819,34 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use ja_readability_core::finding::{Source, Status};
     use lievre_gpui::core::theme::Mode;
+    use std::fs;
     use std::time::Duration;
 
     use crate::app::{FindingList, load_theme, window_size};
     use crate::examples::{finding, temporary_dirs};
     use crate::model::Model;
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), Modifiers::none());
+    }
+
+    fn select(cx: &mut VisualTestContext, view: &Entity<AnnotateView>, range: Range) {
+        cx.update(|_, cx| {
+            let prose = view.read(cx).prose.clone();
+            prose.update(cx, |_, cx| {
+                cx.emit(ProseViewEvent::Selected {
+                    range: range.start..range.end,
+                })
+            });
+        });
+        draw(cx);
+    }
 
     #[gpui::test]
     fn window_opens_a_finding_restores_a_draft_and_saves_the_comment(cx: &mut TestAppContext) {
@@ -773,18 +877,20 @@ mod tests {
                 ..Default::default()
             }
         });
-        let draw = |cx: &mut VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-        };
-        let click = |cx: &mut VisualTestContext, selector: &'static str| {
-            let bounds = cx.debug_bounds(selector).unwrap();
-            cx.simulate_click(bounds.center(), Modifiers::none());
-        };
         cx.simulate_resize(window_size());
         draw(cx);
         click(cx, "finding-2026-01-01-0042");
         draw(cx);
+        click(cx, "annotate-rewrite");
+        assert!(!cx.read(|cx| {
+            root.read(cx)
+                .annotation
+                .as_ref()
+                .unwrap()
+                .0
+                .read(cx)
+                .rewrite_requested
+        }));
         let prose = cx.debug_bounds("annotate-prose").unwrap();
         cx.simulate_click(
             point(prose.left() + px(110.), prose.top() + px(24.)),
@@ -850,6 +956,24 @@ mod tests {
                 end: report.len()
             }
         );
+        click(cx, "annotate-rewrite");
+        draw(cx);
+        assert!(cx.read(|cx| {
+            root.read(cx)
+                .annotation
+                .as_ref()
+                .unwrap()
+                .0
+                .read(cx)
+                .rewrite_requested
+        }));
+        click(cx, "edit-c1");
+        draw(cx);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        let view = cx.read(|cx| root.read(cx).annotation.as_ref().unwrap().0.clone());
+        assert!(cx.read(|cx| view.read(cx).editor.is_none()));
+        assert_eq!(store.load(id).unwrap(), saved);
         click(cx, "edit-c1");
         draw(cx);
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
@@ -881,5 +1005,106 @@ mod tests {
         click(cx, "confirm-delete-c1");
         draw(cx);
         assert!(store.load(id).unwrap().rounds[1].comments.is_empty());
+
+        select(
+            cx,
+            &view,
+            Range {
+                start: 0,
+                end: "parseDate".len(),
+            },
+        );
+        cx.simulate_input("古い範囲の下書き");
+        clock.advance_clock(Duration::from_millis(300));
+        draw(cx);
+        assert!(DraftComment::restore(&store.load(id).unwrap(), 1).is_some());
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a backspace"
+        } else {
+            "ctrl-a backspace"
+        });
+        let new_range = Range {
+            start: "parseDate ".len(),
+            end: report.len(),
+        };
+        select(cx, &view, new_range.clone());
+        assert!(DraftComment::restore(&store.load(id).unwrap(), 1).is_none());
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).editor.as_ref().unwrap().draft.range,
+                new_range
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn failed_save_warns_before_leaving_and_does_not_replace_the_list_model(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| load_theme(cx, Mode::Paper));
+        for action in [LeaveAction::BackToList, LeaveAction::CloseWindow] {
+            let temp = tempfile::tempdir().unwrap();
+            let dirs = temporary_dirs(temp.path());
+            let id = "2026-01-01-0042";
+            let mut sample = finding(
+                id,
+                Status::Draft,
+                Source::Chat,
+                "example-app",
+                "parseDate の説明",
+            );
+            sample.rounds.clear();
+            Findings::new(&dirs).save(&sample).unwrap();
+            let findings_path = dirs.findings();
+            let (root, cx) = cx.add_window_view(move |window, cx| {
+                FindingList::attach(window, cx);
+                let view = FindingList {
+                    model: Model::new(vec![sample], Default::default()),
+                    dirs: Some(dirs),
+                    last_loaded: Some("2026-01-01 10:08:00".into()),
+                    ..Default::default()
+                };
+                FindingList::install_close_handler(&cx.entity(), window, cx);
+                view
+            });
+            cx.simulate_resize(window_size());
+            draw(cx);
+            click(cx, "finding-2026-01-01-0042");
+            draw(cx);
+            let view = cx.read(|cx| root.read(cx).annotation.as_ref().unwrap().0.clone());
+            select(
+                cx,
+                &view,
+                Range {
+                    start: 0,
+                    end: "parseDate".len(),
+                },
+            );
+            cx.simulate_input("説明を補ってください。");
+            fs::rename(&findings_path, temp.path().join("saved-findings")).unwrap();
+            fs::write(&findings_path, b"example").unwrap();
+            match action {
+                LeaveAction::BackToList => click(cx, "annotate-back"),
+                LeaveAction::CloseWindow => assert!(!cx.simulate_close()),
+            }
+            draw(cx);
+            cx.read(|cx| {
+                assert!(root.read(cx).annotation.is_some());
+                assert_eq!(view.read(cx).error, Some(strings::SAVE_FAILED));
+                assert!(view.read(cx).unsaved_leave == Some(action));
+            });
+            match action {
+                LeaveAction::BackToList => {
+                    click(cx, "annotate-back");
+                    draw(cx);
+                    cx.read(|cx| {
+                        let root = root.read(cx);
+                        assert!(root.annotation.is_none());
+                        assert!(root.model.finding(id).unwrap().rounds.is_empty());
+                    });
+                }
+                LeaveAction::CloseWindow => assert!(cx.simulate_close()),
+            }
+        }
     }
 }

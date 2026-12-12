@@ -103,8 +103,7 @@ pub fn next_comment_id(finding: &mut Finding) -> Result<String> {
 pub struct DraftComment {
     pub range: Range,
     pub body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub round: Option<u32>,
+    pub round: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment_id: Option<String>,
 }
@@ -113,7 +112,7 @@ impl DraftComment {
     pub fn restore(finding: &Finding, index: usize) -> Option<Self> {
         let draft: Self = serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()?;
         let round = finding.rounds.get(index)?;
-        if !can_comment(finding, index) || draft.round.is_some_and(|n| n != round.n) {
+        if !can_comment(finding, index) || draft.round != round.n {
             return None;
         }
         if let Some(id) = &draft.comment_id {
@@ -217,7 +216,7 @@ mod tests {
                 end: "日付".len(),
             },
             body: "書きかけ".into(),
-            round: Some(1),
+            round: 1,
             comment_id: None,
         };
         draft.save(&mut finding).unwrap();
@@ -237,7 +236,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("round");
-        assert_eq!(DraftComment::restore(&finding, 0).unwrap().body, draft.body);
+        assert!(DraftComment::restore(&finding, 0).is_none());
         draft.save(&mut finding).unwrap();
         finding.rounds[0].comments.push(Comment {
             id: "c7".into(),

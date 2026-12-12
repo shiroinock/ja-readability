@@ -19,7 +19,7 @@ use lievre_gpui::ui::{ActiveTheme, LievreTheme, hsla, sans};
 
 use crate::model::{Filters, Model, Row, STATUSES, absolute_time, project_name};
 use crate::{strings, watch};
-use annotate_view::{AnnotateView, BackToList};
+use annotate_view::{AnnotateView, BackToList, LeaveAction};
 
 pub fn window_size() -> Size<Pixels> {
     size(px(1280.), px(820.))
@@ -65,15 +65,7 @@ pub fn run(dirs: Dirs) -> Result<()> {
                         })
                         .detach();
                     let view = cx.new(|cx| FindingList::watch(dirs, updates, window, cx));
-                    let weak = view.downgrade();
-                    window.on_window_should_close(cx, move |_, cx| {
-                        weak.update(cx, |view, cx| {
-                            view.annotation.as_ref().is_none_or(|(annotation, _, _)| {
-                                annotation.update(cx, AnnotateView::flush_editor)
-                            })
-                        })
-                        .unwrap_or(true)
-                    });
+                    FindingList::install_close_handler(&view, window, cx);
                     view
                 },
             )
@@ -114,6 +106,18 @@ impl EventEmitter<OpenFinding> for FindingList {}
 impl EventEmitter<RequestRewrite> for FindingList {}
 
 impl FindingList {
+    fn install_close_handler(view: &Entity<Self>, window: &Window, cx: &App) {
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |view, cx| {
+                view.annotation.as_ref().is_none_or(|(annotation, _, _)| {
+                    annotation.update(cx, |view, cx| view.try_leave(LeaveAction::CloseWindow, cx))
+                })
+            })
+            .unwrap_or(true)
+        });
+    }
+
     fn attach(window: &Window, cx: &mut Context<Self>) {
         let this = cx.entity();
         cx.subscribe_in(&this, window, |view, _, OpenFinding(id), window, cx| {
@@ -143,11 +147,14 @@ impl FindingList {
         });
         let annotation = cx.new(|cx| AnnotateView::new(finding, store, saved_at, window, cx));
         let back = cx.subscribe(&annotation, |view, annotation, _: &BackToList, cx| {
-            view.model.replace(annotation.read(cx).finding().clone());
+            if let Some(finding) = annotation.read(cx).saved_finding() {
+                view.model.replace(finding.clone());
+            }
             view.annotation = None;
             cx.notify();
         });
-        let rewrite = cx.subscribe(&annotation, |_, _, RequestRewrite(id), cx| {
+        let rewrite = cx.subscribe(&annotation, |_, annotation, RequestRewrite(id), cx| {
+            annotation.update(cx, AnnotateView::note_rewrite_request);
             cx.emit(RequestRewrite(id.clone()));
         });
         self.annotation = Some((annotation, back, rewrite));
@@ -541,7 +548,7 @@ mod tests {
         cx.simulate_click(rows[0].center(), gpui::Modifiers::none());
         cx.read(|cx| {
             let (annotation, _, _) = view.read(cx).annotation.as_ref().unwrap();
-            assert_eq!(annotation.read(cx).finding().id, "2026-01-01-0008");
+            assert_eq!(annotation.read(cx).id(), "2026-01-01-0008");
         });
     }
 }

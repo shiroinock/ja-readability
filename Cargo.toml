@@ -7,9 +7,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# gpui と lievre-gpui は、画面を作る段(docs/design.md の段 3)で足す。
 [workspace.dependencies]
 ja-readability-core = { path = "crates/core" }
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+lievre-gpui = { git = "https://github.com/shiroinock/lievre", rev = "92fa117929b14ee9da2357f33fc9d9738302d5b5", default-features = false }
 
 [profile.release]
 debug = false

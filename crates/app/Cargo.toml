@@ -1,6 +1,6 @@
 [package]
 name = "ja-readability"
-description = "jr: 読みづらい応答を送り、指摘として溜める(段 1 は CLI だけ)"
+description = "jr: 読みづらい応答を送り、指摘として溜める"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -11,11 +11,20 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+async-channel = "2.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
+gpui.workspace = true
+gpui_platform.workspace = true
 ja-readability-core.workspace = true
+lievre-gpui.workspace = true
+notify = { version = "8.2", default-features = false, features = ["macos_kqueue"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+
+[features]
+capture = ["gpui/test-support", "gpui_platform/test-support"]

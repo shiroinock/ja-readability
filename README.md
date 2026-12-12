@@ -4,15 +4,16 @@ Claude の応答が読みづらかったとき、その応答を `/jr` ひとつ
 「ここで何がわからないか」をコメントして直し案をもらい、確定した指摘から
 Claude への日本語の書き方のルールを育てるための道具です。
 
-いまは**段 1**(指摘の保存・transcript の読み方・`jr send`・受け箱・プラグイン)までができています。
-コメントと直し案の画面(gpui)は、次の段で作ります。設計は [docs/design.md](docs/design.md)。
+指摘を送って保存し、一覧で絞り込めます。
+本文にコメントを書く画面と直し案の画面は、次の段で作ります。設計は [docs/design.md](docs/design.md)。
 
 ## 使い方
 
 ```sh
-# CLI を試す(Nix)
-nix run github:shiroinock/ja-readability -- --help
+nix run github:shiroinock/ja-readability
 ```
+
+インストール済みなら、`jr` を引数なしで起動すると指摘の一覧が開きます。
 
 ### Claude Code から送る(`/jr`)
 
@@ -62,3 +63,9 @@ nix flake check
 ```
 
 試験は、`claude` を呼ばず、会話の例もすべて作り物です(ネットワークには出ません)。
+
+画面の見た目を PNG に書き出す `--capture` は、作り物の指摘だけで一覧を描きます(通常のビルドには含みません)。gpui の画像の書き出しが対応しているのは今のところ macOS だけなので、Linux では動きません。
+
+```sh
+cargo run --features capture -- --capture <フォルダ> [--theme paper|ink]
+```

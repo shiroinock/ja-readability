@@ -1,7 +1,13 @@
 //! `jr`: 読みづらい応答を送り、指摘として溜める。
-//!
-//! 段 1 は CLI だけ(`jr send`・`jr inbox`)。引数なしで画面を開く口は、画面を作る段で足す。
+mod app;
+#[cfg(feature = "capture")]
+mod capture;
+#[cfg(any(feature = "capture", test))]
+mod examples;
 mod hook;
+mod model;
+mod strings;
+mod watch;
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -19,9 +25,13 @@ use ja_readability_core::transcript;
 
 #[derive(Parser)]
 #[command(name = "jr", version, about = "読みづらい応答を送り、指摘として溜める")]
+#[cfg_attr(feature = "capture", command(args_conflicts_with_subcommands = true))]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    #[cfg(feature = "capture")]
+    #[command(flatten)]
+    capture: capture::Args,
 }
 
 #[derive(Subcommand)]
@@ -67,7 +77,14 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    if matches!(&cli.command, Command::Send(a) if a.hook) {
+    let Some(command) = cli.command else {
+        #[cfg(feature = "capture")]
+        if let Some(dir) = cli.capture.capture {
+            return capture::run(dir, cli.capture.theme);
+        }
+        return app::run(Dirs::from_env()?);
+    };
+    if matches!(&command, Command::Send(a) if a.hook) {
         // hook は、どの失敗でも展開を止める JSON を返す(失敗を通すと、モデルが呼ばれてトークンを使う)。
         let mut input = String::new();
         let read = std::io::stdin().read_to_string(&mut input);
@@ -80,7 +97,7 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     let dirs = Dirs::from_env()?;
-    match cli.command {
+    match command {
         Command::Send(args) if args.hook => unreachable!("上で処理した"),
         Command::Send(args) => {
             let config = Config::load(&dirs)?;

@@ -11,7 +11,9 @@ use gpui::{
 use ja_readability_core::finding::{
     AnswerStatus, Comment, Finding, Findings, Range, Round, Status,
 };
-use ja_readability_core::rewrite::{rewrite_error, rewrite_failed_at};
+use ja_readability_core::rewrite::{
+    changed_comments, mark_changed_comment, rewrite_error, rewrite_failed_at,
+};
 use lievre_gpui::ui::button::{Badge, Button, Size, Tone, Variant};
 use lievre_gpui::ui::composer::{Composer, ComposerEvent, ComposerOptions};
 use lievre_gpui::ui::prose_view::{ProseMark, ProseView, ProseViewEvent};
@@ -24,7 +26,6 @@ use lievre_gpui::ui::thread_card::{
 use lievre_gpui::ui::{ActiveTheme, hsla, sans};
 
 use super::RequestRewrite;
-use super::rewriting::{changed_comments, mark_changed_comment};
 use crate::annotate::{self, DraftComment};
 use crate::model::{absolute_time, project_name};
 use crate::strings;
@@ -124,8 +125,8 @@ impl AnnotateView {
             && !self.round().comments.is_empty()
     }
 
-    fn can_confirm(&self) -> bool {
-        self.index + 1 == self.finding.rounds.len() && crate::confirm::can_confirm(&self.finding)
+    fn can_open_confirmation(&self) -> bool {
+        self.index + 1 == self.finding.rounds.len() && crate::confirm::can_discard(&self.finding)
     }
 
     pub(super) fn show_confirmation_unavailable(&mut self, cx: &mut Context<Self>) {
@@ -997,18 +998,29 @@ impl Render for AnnotateView {
                                 ),
                         )
                     })
-                    .when(self.can_confirm(), |bar| {
+                    .when(self.can_open_confirmation(), |bar| {
                         bar.child(
                             div()
                                 .id("annotate-confirm")
                                 .debug_selector(|| "annotate-confirm".into())
-                                .child(Button::new("open-confirm", strings::CONFIRM).on_click(
-                                    cx.listener(|view, _, _, cx| {
-                                        if view.can_confirm() && view.flush_editor(cx) {
-                                            cx.emit(OpenConfirmation(view.id().to_owned()));
-                                        }
-                                    }),
-                                )),
+                                .child(
+                                    Button::new(
+                                        "open-confirm",
+                                        if crate::confirm::can_confirm(&self.finding) {
+                                            strings::CONFIRM
+                                        } else {
+                                            strings::DISCARD_FINDING
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            if view.can_open_confirmation() && view.flush_editor(cx)
+                                            {
+                                                cx.emit(OpenConfirmation(view.id().to_owned()));
+                                            }
+                                        },
+                                    )),
+                                ),
                         )
                     }),
             )

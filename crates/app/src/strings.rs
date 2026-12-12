@@ -51,7 +51,6 @@ pub const RETRY_REWRITE: &str = "もう一度";
 pub const REWRITE_FAILED: &str = "直し案を作れませんでした";
 pub const REWRITE_SAVE_FAILED: &str = "直し案の作成状態を保存できません";
 pub const REWRITE_INTERRUPTED: &str = "アプリを閉じたため中断した";
-pub const REWRITE_SOURCE_CHANGED: &str = "作成中に依頼した版の本文が変わりました";
 pub const COMMENT_CHANGED: &str = "直し案を頼んだあとに変わったコメント";
 pub const COMMENTS_CHANGED: &str = "直し案を頼んだあとに変わったコメントがあります";
 pub const NO_CONVERSATION: &str = "元の会話を分岐せずに作ったため、情報を補えないことがあります";
@@ -82,12 +81,17 @@ pub const SAVE_FAILED: &str = "コメントを保存できません";
 pub const COMMENT_NUMBER_FULL: &str = "コメントの連番を割り当てられません";
 pub const CONFIRM: &str = "確定する";
 pub const CONFIRM_TITLE: &str = "指摘の確定";
+pub const DISCARD_TITLE: &str = "指摘の破棄";
+pub const PREVIEW_CONFIRMED: &str = "confirmed";
+pub const PREVIEW_DISCARDED: &str = "discarded";
 pub const CONFIRMED_TITLE: &str = "確定した指摘";
 pub const DISCARD_FINDING: &str = "捨てる";
 pub const CONFIRM_DISCARD_FINDING: &str = "指摘を捨てる";
 pub const DISCARD_FINDING_PROMPT: &str = "指摘を破棄しますか？";
 pub const CONFIRM_SAVE_FAILED: &str = "指摘の状態を保存できません";
 pub const CONFIRM_CHANGED: &str = "指摘の状態か最後の版が変わりました。指摘を開き直してください";
+pub const CONFIRM_COMMENT_DRAFT: &str =
+    "書きかけのコメントがあります。送るか捨ててから確定してください";
 pub const CONFIRM_TAGS_FAILED: &str = "タグの設定を読み込めません";
 pub const CONFIRM_TAGS_HINT: &str =
     "タグを追加するには設定ファイルの [tags] extra に書いてください";

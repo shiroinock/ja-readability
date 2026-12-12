@@ -116,6 +116,10 @@ pub struct DraftComment {
 }
 
 impl DraftComment {
+    pub fn exists(finding: &Finding) -> bool {
+        finding.extra.contains_key(DRAFT)
+    }
+
     pub fn stored(finding: &Finding) -> Option<Self> {
         serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()
     }

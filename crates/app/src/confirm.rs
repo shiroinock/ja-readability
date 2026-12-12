@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, Local, SecondsFormat};
 use ja_readability_core::finding::{Finding, Findings, Status};
 
-use crate::strings;
+use crate::{annotate::DraftComment, strings};
 
 pub fn can_confirm(finding: &Finding) -> bool {
     finding.status == Status::Draft
@@ -17,25 +17,46 @@ pub enum Decision<'a> {
     Discard,
 }
 
+pub fn can_discard(finding: &Finding) -> bool {
+    matches!(finding.status, Status::Draft | Status::Failed)
+}
+
+pub fn read_for_decision(
+    store: &Findings,
+    previewed: &Finding,
+    decision: &Decision<'_>,
+) -> Result<Finding> {
+    let current = store.load(&previewed.id)?;
+    ensure!(
+        !DraftComment::exists(&current),
+        strings::CONFIRM_COMMENT_DRAFT
+    );
+    let allowed = match decision {
+        Decision::Confirm { .. } => {
+            can_confirm(&current)
+                && current.rounds.last().map(|r| (r.n, &r.text))
+                    == previewed.rounds.last().map(|r| (r.n, &r.text))
+        }
+        Decision::Discard => can_discard(&current),
+    };
+    ensure!(allowed, strings::CONFIRM_CHANGED);
+    Ok(current)
+}
+
 pub fn commit(
     store: &Findings,
     previewed: &Finding,
     decision: Decision<'_>,
     now: DateTime<Local>,
 ) -> Result<Finding> {
-    let mut current = store.load(&previewed.id)?;
-    ensure!(
-        can_confirm(&current)
-            && current.rounds.last().map(|r| (r.n, &r.text))
-                == previewed.rounds.last().map(|r| (r.n, &r.text)),
-        strings::CONFIRM_CHANGED
-    );
+    let mut current = read_for_decision(store, previewed, &decision)?;
     match decision {
         Decision::Confirm { tags, note } => {
             current.status = Status::Confirmed;
             current.confirmed_at = Some(now.to_rfc3339_opts(SecondsFormat::Secs, false));
             current.tags = tags.to_vec();
-            current.note = (!note.trim().is_empty()).then(|| note.to_owned());
+            let note = note.trim();
+            current.note = (!note.is_empty()).then(|| note.to_owned());
         }
         Decision::Discard => current.status = Status::Discarded,
     }
@@ -86,6 +107,7 @@ pub struct Preview<'a> {
     pub comments: usize,
     pub tags: &'a [String],
     pub note: &'a str,
+    pub has_comment_draft: bool,
 }
 
 impl<'a> Preview<'a> {
@@ -100,12 +122,14 @@ impl<'a> Preview<'a> {
                 .sum(),
             tags,
             note,
+            has_comment_draft: DraftComment::exists(finding),
         }
     }
 }
 
 pub fn unknown_count(text: &str) -> usize {
-    text.split("〔要確認:")
+    text.replace("〔要確認：", "〔要確認:")
+        .split("〔要確認:")
         .skip(1)
         .filter(|part| {
             part.split_once('〕')
@@ -165,8 +189,10 @@ mod tests {
         assert_eq!(preview.tags, tags);
         assert_eq!(preview.note, "例を補う");
         assert_eq!(
-            unknown_count("〔要確認: 〕〔要確認:関数名〕\n〔要確認:入力〕〔要確認:未完"),
-            2
+            unknown_count(
+                "〔要確認: 〕〔要確認:関数名〕\n〔要確認：入力〕〔要確認： 〕〔要確認：詳細〕〔要確認:未完"
+            ),
+            3
         );
     }
 
@@ -183,7 +209,7 @@ mod tests {
         let now = Local::now();
         let decision = || Decision::Confirm {
             tags: &tags,
-            note: "一行目\n二行目",
+            note: " \n一行目\n二行目　\n",
         };
         let confirmed = commit(&store, &previewed, decision(), now).unwrap();
         assert_eq!(confirmed.status, Status::Confirmed);
@@ -220,5 +246,65 @@ mod tests {
             .is_err()
         );
         assert_eq!(store.load(&previewed.id).unwrap(), current);
+    }
+
+    #[test]
+    fn both_decisions_recheck_for_an_unsent_comment() {
+        use ja_readability_core::finding::Range;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Findings::new(&temporary_dirs(temp.path()));
+        let previewed = annotation();
+        let mut current = previewed.clone();
+        DraftComment {
+            range: Range { start: 2, end: 11 },
+            body: "入力の例を補ってください。".into(),
+            round: 2,
+            comment_id: None,
+        }
+        .save(&mut current)
+        .unwrap();
+        store.save(&current).unwrap();
+        assert!(Preview::new(&current, &[], "").has_comment_draft);
+        for decision in [
+            Decision::Confirm {
+                tags: &[],
+                note: "",
+            },
+            Decision::Discard,
+        ] {
+            assert_eq!(
+                commit(&store, &previewed, decision, Local::now())
+                    .unwrap_err()
+                    .to_string(),
+                strings::CONFIRM_COMMENT_DRAFT
+            );
+            assert_eq!(store.load(&previewed.id).unwrap(), current);
+        }
+    }
+
+    #[test]
+    fn discards_empty_drafts_and_failed_findings_but_leaves_other_statuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Findings::new(&temporary_dirs(temp.path()));
+        let mut finding = annotation();
+        finding.rounds.clear();
+        for status in [
+            Status::Draft,
+            Status::Failed,
+            Status::Generating,
+            Status::Confirmed,
+            Status::Discarded,
+        ] {
+            finding.status = status;
+            store.save(&finding).unwrap();
+            let result = commit(&store, &finding, Decision::Discard, Local::now());
+            if matches!(status, Status::Draft | Status::Failed) {
+                assert_eq!(result.unwrap().status, Status::Discarded);
+            } else {
+                assert!(result.is_err(), "{status:?}");
+                assert_eq!(store.load(&finding.id).unwrap(), finding);
+            }
+        }
     }
 }

@@ -1,24 +1,22 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use gpui::{Context, Entity, Task, Window};
 use ja_readability_core::backend::{Backend, BackendError, RewriteRequest, RewriteResult};
 use ja_readability_core::claude_cli::ClaudeCli;
 use ja_readability_core::config::Config;
 use ja_readability_core::dirs::Dirs;
-use ja_readability_core::finding::{Finding, Findings, Round, Status};
+use ja_readability_core::finding::{Finding, Findings, Status};
 use ja_readability_core::proc::{CancelGuard, CancelHandle};
 use ja_readability_core::rewrite::{
-    RewriteContext, begin_rewrite, mark_failed, request_rewrite, reset_rewrite,
-    rewrite_owner_is_gone, rewrite_owner_pid,
+    RewriteContext, request_rewrite, reset_rewrite, rewrite_owner_is_gone, rewrite_owner_pid,
+    save_rewrite_result, start_saved_rewrite, update_active_rewrite,
 };
 
 use super::{AnnotateView, FindingList};
 use crate::annotate::DraftComment;
 use crate::strings;
-
-const CHANGED_COMMENTS: &str = "changedComments";
 
 pub(super) struct RewriteJob {
     pub(super) started: Instant,
@@ -58,21 +56,7 @@ impl FindingList {
         }
 
         let store = Findings::new(&dirs);
-        let snapshot = (|| -> Result<Option<Finding>> {
-            let mut finding = store.load(id)?;
-            if !matches!(finding.status, Status::Draft | Status::Failed)
-                || finding
-                    .rounds
-                    .last()
-                    .is_none_or(|round| round.comments.is_empty())
-            {
-                return Ok(None);
-            }
-            begin_rewrite(&mut finding, std::process::id());
-            store.save(&finding)?;
-            Ok(Some(finding))
-        })();
-        let snapshot = match snapshot {
+        let snapshot = match start_saved_rewrite(&store, id) {
             Ok(Some(finding)) => finding,
             Ok(None) => return,
             Err(error) => {
@@ -163,11 +147,8 @@ impl FindingList {
         let flushed = annotation
             .as_ref()
             .is_none_or(|view| view.update(cx, |view, cx| view.flush_editor(cx)));
-        let saved = self.update_rewrite(id, |finding| {
-            let result = result.and_then(|generated| append_round(finding, snapshot, generated));
-            if let Err(error) = result {
-                *finding = mark_failed(finding, &error);
-            }
+        let saved = self.rewrite_store().and_then(|store| {
+            save_rewrite_result(&store, snapshot, result, DraftComment::relocate_saved)
         });
         match saved {
             Ok(finding) => {
@@ -215,7 +196,9 @@ impl FindingList {
         let job = self.rewrites.remove(id)?;
         job.cancel.cancel();
         // 窓を閉じる操作もユーザーによる中止なので、失敗ではなく下書きに戻す。
-        Some(self.update_rewrite(id, |finding| reset_rewrite(finding, Status::Draft)))
+        Some(self.rewrite_store().and_then(|store| {
+            update_active_rewrite(&store, id, |finding| reset_rewrite(finding, Status::Draft))
+        }))
     }
 
     fn reset_orphaned_rewrite(
@@ -254,19 +237,10 @@ impl FindingList {
         self.publish_rewrite(finding, false, window, cx);
     }
 
-    fn update_rewrite(&self, id: &str, change: impl FnOnce(&mut Finding)) -> Result<Finding> {
-        let store = Findings::new(self.dirs.as_ref().context(strings::REWRITE_SAVE_FAILED)?);
-        let mut finding = store.load(id)?;
-        // 別の操作が状態を変えていた場合は、新しい状態を保つ。
-        ensure!(
-            finding.status == Status::Generating
-                && rewrite_owner_pid(&finding) == Some(std::process::id()),
-            "{}",
-            strings::REWRITE_SOURCE_CHANGED
-        );
-        change(&mut finding);
-        store.save(&finding)?;
-        Ok(finding)
+    fn rewrite_store(&self) -> Result<Findings> {
+        Ok(Findings::new(
+            self.dirs.as_ref().context(strings::REWRITE_SAVE_FAILED)?,
+        ))
     }
 
     fn publish_rewrite(
@@ -298,73 +272,13 @@ impl FindingList {
     }
 }
 
-fn append_round(finding: &mut Finding, snapshot: &Finding, mut generated: Finding) -> Result<()> {
-    let requested = snapshot
-        .rounds
-        .last()
-        .context(strings::REWRITE_SOURCE_CHANGED)?;
-    let current = finding
-        .rounds
-        .last()
-        .context(strings::REWRITE_SOURCE_CHANGED)?;
-    ensure!(
-        current.n == requested.n && current.text == requested.text,
-        "{}",
-        strings::REWRITE_SOURCE_CHANGED
-    );
-    let mut round = generated
-        .rounds
-        .pop()
-        .context(strings::REWRITE_SOURCE_CHANGED)?;
-    let mut changed = Vec::new();
-    for comment in &current.comments {
-        if !requested.comments.contains(comment) {
-            changed.push(comment.id.as_str());
-        }
-    }
-    for comment in &requested.comments {
-        if !current.comments.iter().any(|saved| saved.id == comment.id) {
-            changed.push(comment.id.as_str());
-        }
-    }
-    if !changed.is_empty() {
-        round
-            .extra
-            .insert(CHANGED_COMMENTS.into(), serde_json::json!(changed));
-    }
-    finding.rounds.push(round);
-    DraftComment::relocate_saved(finding)?;
-    reset_rewrite(finding, Status::Draft);
-    Ok(())
-}
-
-pub(super) fn changed_comments(round: &Round) -> impl Iterator<Item = &str> {
-    round
-        .extra
-        .get(CHANGED_COMMENTS)
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-}
-
-pub(super) fn mark_changed_comment(round: &mut Round, id: &str) {
-    let mut ids: Vec<_> = changed_comments(round).collect();
-    if !ids.contains(&id) {
-        ids.push(id);
-        round
-            .extra
-            .insert(CHANGED_COMMENTS.into(), serde_json::json!(ids));
-    }
-}
-
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use ja_readability_core::rewrite::rewrite_error;
+    use ja_readability_core::rewrite::{begin_rewrite, changed_comments, rewrite_error};
     use lievre_gpui::core::theme::Mode;
 
     use super::*;

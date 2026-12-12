@@ -6,9 +6,12 @@ use std::path::PathBuf;
 use ja_readability_core::claude_cli::ClaudeCli;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::finding::{
-    Comment, Finding, Findings, Project, Quote, Range, Session, Source, Status,
+    AnswerStatus, Comment, Finding, Findings, Project, Quote, Range, Session, Source, Status,
 };
-use ja_readability_core::rewrite::{RewriteContext, begin_rewrite, request_rewrite};
+use ja_readability_core::rewrite::{
+    MISSING_COMMENT_REPLY, RewriteContext, request_rewrite, rewrite_error, save_rewrite_result,
+    start_saved_rewrite,
+};
 use serde_json::Value;
 
 #[test]
@@ -87,22 +90,33 @@ fn real_claude_end_to_end() {
     });
     let store = Findings::new(&dirs);
     store.save(&finding).unwrap();
-    let mut snapshot = store.load(id).unwrap();
-    begin_rewrite(&mut snapshot, std::process::id());
-    store.save(&snapshot).unwrap();
+    let snapshot = start_saved_rewrite(&store, id).unwrap().unwrap();
+    assert_eq!(snapshot.status, Status::Generating);
     let backend = ClaudeCli::from_dirs(&dirs).unwrap();
-    let revised = request_rewrite(&snapshot, &backend, RewriteContext::new(&dirs)).unwrap();
-    store.save(&revised).unwrap();
+    let result = request_rewrite(&snapshot, &backend, RewriteContext::new(&dirs));
+    save_rewrite_result(&store, &snapshot, result, |_| Ok(())).unwrap();
 
     let saved = store.load(id).unwrap();
-    assert_eq!(saved.status, Status::Draft);
+    assert_eq!(
+        saved.status,
+        Status::Draft,
+        "{}",
+        rewrite_error(&saved).unwrap_or_default()
+    );
     assert_eq!(saved.rounds.len(), 2);
     let generated = saved.rounds[1].generated.as_ref().unwrap();
     assert!(generated.fork.is_some(), "元の会話から分岐できませんでした");
+    let answer = generated
+        .answers
+        .iter()
+        .find(|answer| answer.comment == "c1")
+        .expect("コメント c1 に対応する回答が必要です");
     assert!(
-        generated
-            .answers
-            .iter()
-            .any(|answer| answer.comment == "c1" && !answer.reply.is_empty())
+        !answer.reply.trim().is_empty(),
+        "コメント c1 の回答が空です"
+    );
+    assert!(
+        answer.status != AnswerStatus::Unknown || answer.reply.trim() != MISSING_COMMENT_REPLY,
+        "コメント c1 への回答がなく、定型文で補われました"
     );
 }

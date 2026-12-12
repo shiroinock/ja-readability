@@ -234,7 +234,7 @@ impl FindingList {
             None => self.model.finding(id).cloned(),
         };
         match finding {
-            Some(finding) if crate::confirm::can_confirm(&finding) => {
+            Some(finding) if crate::confirm::can_discard(&finding) => {
                 self.show_confirmation(finding, window, cx);
             }
             _ => annotation.update(cx, AnnotateView::show_confirmation_unavailable),
@@ -244,7 +244,7 @@ impl FindingList {
     fn show_confirmation(&mut self, finding: Finding, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.dirs.as_ref().map(Findings::new);
         let extra = match &self.dirs {
-            Some(dirs) if finding.status == Status::Draft => {
+            Some(dirs) if crate::confirm::can_confirm(&finding) => {
                 Config::load(dirs).map(|config| config.tags.extra)
             }
             _ => Ok(Vec::new()),

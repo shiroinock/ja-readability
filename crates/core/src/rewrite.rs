@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::backend::{Backend, DEFAULT_REWRITE_TIMEOUT, PreviousRound, RewriteRequest};
 use crate::dirs::Dirs;
-use crate::finding::{AnswerStatus, Extra, Finding, Generated, Round, Status};
+use crate::finding::{Answer, AnswerStatus, Extra, Finding, Generated, Round, Status};
 use crate::proc::{CancelHandle, redact};
 
 const REWRITE_ERROR: &str = "rewriteError";
@@ -72,7 +72,8 @@ pub fn request_rewrite(
         cancel: cx.cancel,
         original: finding.original.clone(),
     };
-    let result = backend.rewrite(&request)?;
+    let mut result = backend.rewrite(&request)?;
+    normalize_answers(&last.comments, &mut result.answers, &mut result.warnings);
     let mut extra = Extra::new();
     if !result.changes.is_empty() {
         extra.insert("changes".into(), json!(result.changes));
@@ -109,6 +110,37 @@ pub fn request_rewrite(
         extra: Extra::new(),
     });
     Ok(updated)
+}
+
+/// コメントごとに答えを 1 つにそろえる。答えの無いコメントは `unknown` で埋め、
+/// 存在しないコメントへの答えと、同じコメントへの 2 つ目以降の答えは捨てる。
+fn normalize_answers(
+    comments: &[crate::finding::Comment],
+    answers: &mut Vec<Answer>,
+    warnings: &mut Vec<String>,
+) {
+    let before = answers.len();
+    let mut seen = std::collections::HashSet::new();
+    answers.retain(|answer| {
+        comments.iter().any(|comment| comment.id == answer.comment)
+            && seen.insert(answer.comment.clone())
+    });
+    if answers.len() != before {
+        warnings.push("対応しないコメントへの答えか、重複した答えを捨てた".into());
+    }
+    for comment in comments {
+        if !seen.contains(&comment.id) {
+            warnings.push(format!(
+                "コメント {} への答えが返らなかったので、要確認にした",
+                comment.id
+            ));
+            answers.push(Answer {
+                comment: comment.id.clone(),
+                status: AnswerStatus::Unknown,
+                reply: "Claude から答えが返らなかった。もう一度頼むか、コメントを書き直す。".into(),
+            });
+        }
+    }
 }
 
 /// コメントと版を保ったまま失敗の状態を返す。`Findings::save` で保存できる。

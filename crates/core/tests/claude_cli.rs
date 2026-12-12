@@ -499,3 +499,47 @@ fn draft() -> Finding {
         "この関数を直しました。".into(),
     )
 }
+
+struct PartialBackend;
+
+impl Backend for PartialBackend {
+    fn rewrite(&self, _: &RewriteRequest) -> Result<RewriteResult, BackendError> {
+        let answer = |comment: &str| Answer {
+            comment: comment.into(),
+            status: AnswerStatus::Filled,
+            reply: "parseDate の引数を補いました。".into(),
+        };
+        Ok(RewriteResult {
+            text: "parseDate を直しました。".into(),
+            answers: vec![answer("c1"), answer("c1"), answer("zz")],
+            ..RewriteResult::default()
+        })
+    }
+}
+
+#[test]
+fn comments_without_an_answer_become_unknown() {
+    let fixture = Fixture::new(OK);
+    let mut finding = draft();
+    let mut second = comment();
+    second.id = "c2".into();
+    finding.rounds[0].comments.push(comment());
+    finding.rounds[0].comments.push(second);
+    let updated = request_rewrite(
+        &finding,
+        &PartialBackend,
+        RewriteContext::new(&fixture.dirs),
+    )
+    .unwrap();
+    let generated = updated.rounds[1].generated.as_ref().unwrap();
+    let ids: Vec<_> = generated
+        .answers
+        .iter()
+        .map(|a| a.comment.as_str())
+        .collect();
+    assert_eq!(ids, ["c1", "c2"]);
+    assert_eq!(generated.answers[0].status, AnswerStatus::Filled);
+    assert_eq!(generated.answers[1].status, AnswerStatus::Unknown);
+    assert_eq!(generated.unknowns, ["c2"]);
+    assert_eq!(generated.extra["warnings"].as_array().unwrap().len(), 2);
+}

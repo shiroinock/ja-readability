@@ -11,11 +11,15 @@ use serde_json::json;
 
 use crate::backend::{Backend, DEFAULT_REWRITE_TIMEOUT, PreviousRound, RewriteRequest};
 use crate::dirs::Dirs;
-use crate::finding::{Answer, AnswerStatus, Extra, Finding, Generated, Round, Status};
+use crate::finding::{Answer, AnswerStatus, Extra, Finding, Findings, Generated, Round, Status};
 use crate::proc::{CancelHandle, redact};
 
 const REWRITE_ERROR: &str = "rewriteError";
 const REWRITE_OWNER_PID: &str = "rewriteOwnerPid";
+const CHANGED_COMMENTS: &str = "changedComments";
+const SOURCE_CHANGED: &str = "作成中に依頼した版の本文が変わりました";
+pub const MISSING_COMMENT_REPLY: &str =
+    "Claude から答えが返らなかった。もう一度頼むか、コメントを書き直す。";
 
 pub fn rewrite_error(finding: &Finding) -> Option<&str> {
     finding.extra.get(REWRITE_ERROR)?.get("message")?.as_str()
@@ -49,6 +53,103 @@ pub fn rewrite_owner_is_gone(finding: &Finding) -> bool {
     rewrite_owner_pid(finding)
         .and_then(|pid| Pid::from_raw(pid as i32))
         .is_some_and(|pid| test_kill_process(pid) == Err(Errno::SRCH))
+}
+
+pub fn start_saved_rewrite(store: &Findings, id: &str) -> Result<Option<Finding>> {
+    let mut finding = store.load(id)?;
+    if !matches!(finding.status, Status::Draft | Status::Failed)
+        || finding
+            .rounds
+            .last()
+            .is_none_or(|round| round.comments.is_empty())
+    {
+        return Ok(None);
+    }
+    begin_rewrite(&mut finding, std::process::id());
+    store.save(&finding)?;
+    Ok(Some(finding))
+}
+
+pub fn update_active_rewrite(
+    store: &Findings,
+    id: &str,
+    update: impl FnOnce(&mut Finding),
+) -> Result<Finding> {
+    let mut finding = store.load(id)?;
+    // 別の操作が状態を変えていた場合は、新しい状態を保つ。
+    ensure!(
+        finding.status == Status::Generating
+            && rewrite_owner_pid(&finding) == Some(std::process::id()),
+        "{SOURCE_CHANGED}"
+    );
+    update(&mut finding);
+    store.save(&finding)?;
+    Ok(finding)
+}
+
+/// 依頼した版を読み直し、その間に保存されたコメントを保って結果を反映する。
+/// 版の追加に伴う書きかけコメントの更新は、呼び出し側が渡す。
+pub fn save_rewrite_result(
+    store: &Findings,
+    snapshot: &Finding,
+    result: Result<Finding>,
+    update_draft: impl FnOnce(&mut Finding) -> Result<()>,
+) -> Result<Finding> {
+    update_active_rewrite(store, &snapshot.id, |finding| {
+        let result = result.and_then(|generated| {
+            append_round(finding, snapshot, generated)?;
+            update_draft(finding)?;
+            reset_rewrite(finding, Status::Draft);
+            Ok(())
+        });
+        if let Err(error) = result {
+            *finding = mark_failed(finding, &error);
+        }
+    })
+}
+
+fn append_round(finding: &mut Finding, snapshot: &Finding, mut generated: Finding) -> Result<()> {
+    let requested = snapshot.rounds.last().context(SOURCE_CHANGED)?;
+    let current = finding.rounds.last().context(SOURCE_CHANGED)?;
+    ensure!(
+        current.n == requested.n && current.text == requested.text,
+        "{SOURCE_CHANGED}"
+    );
+    let mut round = generated.rounds.pop().context(SOURCE_CHANGED)?;
+    let mut changed = Vec::new();
+    for comment in &current.comments {
+        if !requested.comments.contains(comment) {
+            changed.push(comment.id.as_str());
+        }
+    }
+    for comment in &requested.comments {
+        if !current.comments.iter().any(|saved| saved.id == comment.id) {
+            changed.push(comment.id.as_str());
+        }
+    }
+    if !changed.is_empty() {
+        round.extra.insert(CHANGED_COMMENTS.into(), json!(changed));
+    }
+    finding.rounds.push(round);
+    Ok(())
+}
+
+pub fn changed_comments(round: &Round) -> impl Iterator<Item = &str> {
+    round
+        .extra
+        .get(CHANGED_COMMENTS)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+}
+
+pub fn mark_changed_comment(round: &mut Round, id: &str) {
+    let mut ids: Vec<_> = changed_comments(round).collect();
+    if !ids.contains(&id) {
+        ids.push(id);
+        round.extra.insert(CHANGED_COMMENTS.into(), json!(ids));
+    }
 }
 
 pub struct RewriteContext<'a> {
@@ -173,7 +274,7 @@ fn normalize_answers(
             answers.push(Answer {
                 comment: comment.id.clone(),
                 status: AnswerStatus::Unknown,
-                reply: "Claude から答えが返らなかった。もう一度頼むか、コメントを書き直す。".into(),
+                reply: MISSING_COMMENT_REPLY.into(),
             });
         }
     }

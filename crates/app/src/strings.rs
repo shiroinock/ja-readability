@@ -51,7 +51,6 @@ pub const RETRY_REWRITE: &str = "もう一度";
 pub const REWRITE_FAILED: &str = "直し案を作れませんでした";
 pub const REWRITE_SAVE_FAILED: &str = "直し案の作成状態を保存できません";
 pub const REWRITE_INTERRUPTED: &str = "アプリを閉じたため中断した";
-pub const REWRITE_SOURCE_CHANGED: &str = "作成中に依頼した版の本文が変わりました";
 pub const COMMENT_CHANGED: &str = "直し案を頼んだあとに変わったコメント";
 pub const COMMENTS_CHANGED: &str = "直し案を頼んだあとに変わったコメントがあります";
 pub const NO_CONVERSATION: &str = "元の会話を分岐せずに作ったため、情報を補えないことがあります";
@@ -80,6 +79,58 @@ pub const CLOSE_WITHOUT_SAVING: &str = "もう一度窓を閉じると保存せ�
 pub const NO_SAVE_TIME: &str = "保存時刻 —";
 pub const SAVE_FAILED: &str = "コメントを保存できません";
 pub const COMMENT_NUMBER_FULL: &str = "コメントの連番を割り当てられません";
+pub const CONFIRM: &str = "確定する";
+pub const CONFIRM_TITLE: &str = "指摘の確定";
+pub const DISCARD_TITLE: &str = "指摘の破棄";
+pub const PREVIEW_CONFIRMED: &str = "confirmed";
+pub const PREVIEW_DISCARDED: &str = "discarded";
+pub const CONFIRMED_TITLE: &str = "確定した指摘";
+pub const DISCARD_FINDING: &str = "捨てる";
+pub const CONFIRM_DISCARD_FINDING: &str = "指摘を捨てる";
+pub const DISCARD_FINDING_PROMPT: &str = "指摘を破棄しますか？";
+pub const CONFIRM_SAVE_FAILED: &str = "指摘の状態を保存できません";
+pub const CONFIRM_CHANGED: &str = "指摘の状態か最後の版が変わりました。指摘を開き直してください";
+pub const CONFIRM_COMMENT_DRAFT: &str =
+    "書きかけのコメントがあります。送るか捨ててから確定してください";
+pub const DISCARD_FINDING_WITH_COMMENT_DRAFT: &str =
+    "書きかけのコメントがあります。送るか捨ててから指摘を破棄してください";
+pub const DISCARD_SAVED_COMMENT_DRAFT: &str = "コメントの下書きを破棄する";
+pub const DISCARD_SAVED_COMMENT_DRAFT_PROMPT: &str = "コメントの下書きを破棄しますか？";
+pub const CONFIRM_TAGS_FAILED: &str = "タグの設定を読み込めません";
+pub const CONFIRM_TAGS_HINT: &str =
+    "タグを追加するには設定ファイルの [tags] extra に書いてください";
+pub const INITIAL_TAGS: [&str; 7] = [
+    "指示語",
+    "主語省略",
+    "英語混在",
+    "体言止め",
+    "長文",
+    "構成",
+    "その他",
+];
+pub const CONFIRM_NOTE: &str = "ひとこと（任意）";
+pub const NOTE_PLACEHOLDER: &str = "指摘から得た気づきなど";
+pub const CONFIRM_PREVIEW: &str = "保存される形";
+pub const CONFIRMED_PREVIEW: &str = "保存された内容";
+pub const CONFIRM_UNKNOWN_HINT: &str = "要確認の箇所が残っていても確定できます。";
+pub const CONFIRMED_UNKNOWN_HINT: &str = "本文に要確認の箇所が残っています。";
+pub const EMPTY_FIELD: &str = "—";
+
+pub fn final_round(n: u32) -> String {
+    format!("最後の版（版 {n}）")
+}
+
+pub fn back_to_round(n: u32) -> String {
+    format!("版 {n} に戻る")
+}
+
+pub fn unknowns(count: usize) -> String {
+    format!("要確認 {count}")
+}
+
+pub fn preview_rounds(round_count: usize, comment_count: usize) -> String {
+    format!("{}（{}）", rounds(round_count), comments(comment_count))
+}
 #[cfg(feature = "capture")]
 pub const SAMPLE: &str = "受け箱 · 見本";
 

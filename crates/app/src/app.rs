@@ -1,4 +1,5 @@
 mod annotate_view;
+mod confirm_view;
 mod rewriting;
 
 use std::collections::{HashMap, HashSet};
@@ -12,8 +13,9 @@ use gpui::{
     Subscription, Task, Window, WindowAppearance, WindowBounds, WindowOptions, div, px, size,
 };
 use ja_readability_core::backend::Backend;
+use ja_readability_core::config::Config;
 use ja_readability_core::dirs::Dirs;
-use ja_readability_core::finding::{Findings, Status};
+use ja_readability_core::finding::{Finding, Findings, Status};
 use lievre_gpui::core::theme::{Mode, Theme, ThemeSetting};
 use lievre_gpui::tokens::SCHEMES;
 use lievre_gpui::ui::button::{Badge, Button, Tone};
@@ -24,7 +26,8 @@ use lievre_gpui::ui::{ActiveTheme, LievreTheme, hsla, sans};
 
 use crate::model::{Filters, Model, Row, STATUSES, absolute_time, project_name};
 use crate::{strings, watch};
-use annotate_view::{AnnotateView, BackToList, CancelRewrite, LeaveAction};
+use annotate_view::{AnnotateView, BackToList, CancelRewrite, LeaveAction, OpenConfirmation};
+use confirm_view::{ConfirmEvent, ConfirmView};
 use rewriting::RewriteJob;
 
 pub fn window_size() -> Size<Pixels> {
@@ -105,9 +108,10 @@ pub struct FindingList {
     findings_failed: bool,
     dirs: Option<Dirs>,
     annotation: Option<(Entity<AnnotateView>, Subscription, Subscription)>,
+    confirmation: Option<(Entity<ConfirmView>, Subscription)>,
     backend: Option<Arc<dyn Backend>>,
     rewrites: HashMap<String, RewriteJob>,
-    rewritten: HashSet<String>,
+    locally_saved: HashSet<String>,
     _updates: Option<Task<()>>,
 }
 
@@ -166,6 +170,12 @@ impl FindingList {
             cx.notify();
             return;
         };
+        self.confirmation = None;
+        if finding.status == Status::Confirmed {
+            self.annotation = None;
+            self.show_confirmation(finding, window, cx);
+            return;
+        }
         let saved_at = self.dirs.as_ref().and_then(|dirs| {
             let path = dirs
                 .findings()
@@ -198,7 +208,75 @@ impl FindingList {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &annotation,
+            window,
+            |view, _, OpenConfirmation(id), window, cx| view.open_confirmation(id, window, cx),
+        )
+        .detach();
         self.annotation = Some((annotation, back, rewrite));
+        self.message = None;
+        cx.notify();
+    }
+
+    fn open_confirmation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirmation.is_some() || self.rewrites.contains_key(id) {
+            return;
+        }
+        let Some((annotation, _, _)) = &self.annotation else {
+            return;
+        };
+        if annotation.read(cx).id() != id {
+            return;
+        }
+        let finding = match &self.dirs {
+            Some(dirs) => Findings::new(dirs).load(id).ok(),
+            None => self.model.finding(id).cloned(),
+        };
+        match finding {
+            Some(finding) if crate::confirm::can_discard(&finding) => {
+                self.show_confirmation(finding, window, cx);
+            }
+            _ => annotation.update(cx, AnnotateView::show_confirmation_unavailable),
+        }
+    }
+
+    fn show_confirmation(&mut self, finding: Finding, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.dirs.as_ref().map(Findings::new);
+        let extra = match &self.dirs {
+            Some(dirs) if crate::confirm::can_confirm(&finding) => {
+                Config::load(dirs).map(|config| config.tags.extra)
+            }
+            _ => Ok(Vec::new()),
+        };
+        let page = cx.new(|cx| ConfirmView::new(finding, store, extra, window, cx));
+        let events = cx.subscribe_in(
+            &page,
+            window,
+            |view, page, event: &ConfirmEvent, window, cx| {
+                if matches!(
+                    event,
+                    ConfirmEvent::Saved | ConfirmEvent::CommentDraftDiscarded
+                ) {
+                    let finding = page.read(cx).finding().clone();
+                    view.locally_saved.insert(finding.id.clone());
+                    view.model.replace(finding.clone());
+                    if matches!(event, ConfirmEvent::CommentDraftDiscarded) {
+                        if let Some((annotation, _, _)) = &view.annotation {
+                            annotation.update(cx, |view, cx| {
+                                view.comment_draft_discarded(finding, window, cx)
+                            });
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    view.annotation = None;
+                }
+                view.confirmation = None;
+                cx.notify();
+            },
+        );
+        self.confirmation = Some((page, events));
         self.message = None;
         cx.notify();
     }
@@ -225,7 +303,7 @@ impl FindingList {
                             // 監視スレッドが保存前に読んだ一覧で、画面の状態を巻き戻さない。
                             if let Some(dirs) = &view.dirs {
                                 let store = Findings::new(dirs);
-                                for id in &view.rewritten {
+                                for id in &view.locally_saved {
                                     if let Ok(finding) = store.load(id) {
                                         model.replace(finding);
                                     }
@@ -287,6 +365,15 @@ impl FindingList {
         if !failed && let Some((annotation, _, _)) = &view.annotation {
             annotation.update(cx, |view, cx| view.show_sample_elapsed(12, cx));
         }
+        view
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn example_confirm(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let finding = crate::examples::confirmation();
+        let id = finding.id.clone();
+        let mut view = Self::example_detail(finding, false, window, cx);
+        view.open_confirmation(&id, window, cx);
         view
     }
 
@@ -464,6 +551,9 @@ fn finding_row(row: Row<'_>, cx: &Context<FindingList>) -> impl IntoElement {
 
 impl Render for FindingList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((confirmation, _)) = &self.confirmation {
+            return confirmation.clone().into_any_element();
+        }
         if let Some((annotation, _, _)) = &self.annotation {
             return annotation.clone().into_any_element();
         }
@@ -615,8 +705,8 @@ mod tests {
         assert_eq!(container.bottom() - px(1.), rows[7].bottom());
         cx.simulate_click(rows[0].center(), gpui::Modifiers::none());
         cx.read(|cx| {
-            let (annotation, _, _) = view.read(cx).annotation.as_ref().unwrap();
-            assert_eq!(annotation.read(cx).id(), "2026-01-01-0008");
+            let (confirmation, _) = view.read(cx).confirmation.as_ref().unwrap();
+            assert_eq!(confirmation.read(cx).finding().id, "2026-01-01-0008");
         });
     }
 }

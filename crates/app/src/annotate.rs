@@ -116,6 +116,14 @@ pub struct DraftComment {
 }
 
 impl DraftComment {
+    pub fn exists(finding: &Finding) -> bool {
+        finding.extra.contains_key(DRAFT)
+    }
+
+    pub fn same_saved_draft(left: &Finding, right: &Finding) -> bool {
+        left.extra.get(DRAFT) == right.extra.get(DRAFT)
+    }
+
     pub fn stored(finding: &Finding) -> Option<Self> {
         serde_json::from_value(finding.extra.get(DRAFT)?.clone()).ok()
     }
@@ -135,6 +143,11 @@ impl DraftComment {
         } else {
             quote(&round.text, &draft.range).map(|_| draft)
         }
+    }
+
+    pub fn for_editor(finding: &Finding, index: usize) -> Option<Self> {
+        let draft = Self::restore(finding, index)?;
+        (draft.comment_id.is_some() || index + 1 == finding.rounds.len()).then_some(draft)
     }
 
     pub fn move_to_latest(&mut self, finding: &Finding) {

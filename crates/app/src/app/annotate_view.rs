@@ -319,7 +319,7 @@ impl AnnotateView {
         result.is_ok() && self.save(finding, cx)
     }
 
-    fn flush_editor(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn flush_editor(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(editor) = &self.editor else {
             return true;
         };

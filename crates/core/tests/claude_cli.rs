@@ -275,7 +275,8 @@ fn timeout_does_not_retry() {
     let fixture = Fixture::new("while :; do :; done");
     let mut req = request();
     req.session = Some("example-session".into());
-    req.timeout = Duration::from_secs(2);
+    // 他の試験が CPU を使っていても、偽の claude が起動してから時間切れになる長さにする。
+    req.timeout = Duration::from_secs(6);
     assert!(matches!(
         fixture.cli.rewrite(&req),
         Err(BackendError::Timeout)

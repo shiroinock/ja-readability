@@ -108,6 +108,21 @@ impl EventEmitter<RequestRewrite> for FindingList {}
 impl FindingList {
     fn install_close_handler(view: &Entity<Self>, window: &Window, cx: &App) {
         let weak = view.downgrade();
+        // macOS の終了操作は窓の should_close を通らないので、書きかけの末尾をここで保存する。
+        let quitting = weak.clone();
+        cx.on_app_quit(move |cx| {
+            quitting
+                .update(cx, |view, cx| {
+                    if let Some((annotation, _, _)) = &view.annotation {
+                        annotation.update(cx, |view, cx| {
+                            view.flush_editor(cx);
+                        });
+                    }
+                })
+                .ok();
+            async {}
+        })
+        .detach();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |view, cx| {
                 view.annotation.as_ref().is_none_or(|(annotation, _, _)| {

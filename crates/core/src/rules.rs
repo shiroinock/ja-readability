@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::dirs::Dirs;
 use crate::finding::Extra;
@@ -41,7 +41,11 @@ pub struct Rule {
     pub good: String,
     #[serde(default)]
     pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_check",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub check: Option<serde_json::Value>,
     #[serde(default)]
     pub pinned: bool,
@@ -49,6 +53,29 @@ pub struct Rule {
     pub from: Vec<String>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+fn present_check<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(input).map(Some)
+}
+
+fn sentence_count(text: &str) -> usize {
+    let mut chars = text.chars().peekable();
+    let mut count = 0;
+    let mut has_text = false;
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?')
+            || (ch == '.' && chars.peek().is_none_or(|next| next.is_whitespace()))
+        {
+            count += usize::from(has_text);
+            has_text = false;
+        } else if !ch.is_whitespace() {
+            has_text = true;
+        }
+    }
+    count + usize::from(has_text)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,12 +104,17 @@ impl Rules {
             ] {
                 if value.trim().is_empty() {
                     issues.push(format!("{label}.{field} が空です"));
+                } else if value.trim() != value {
+                    issues.push(format!("{label}.{field} の前後に空白を入れられません"));
+                }
+                if field != "id" && value.contains(['\r', '\n']) {
+                    issues.push(format!("{label}.{field} に改行を入れられません"));
                 }
             }
             if !rule.id.trim().is_empty() && !ids.insert(rule.id.trim()) {
                 issues.push(format!("{label}.id が重複しています"));
             }
-            if rule.reason.matches('。').count() > 1 {
+            if !rule.reason.trim().is_empty() && sentence_count(&rule.reason) != 1 {
                 issues.push(format!("{label}.reason は一文で書いてください"));
             }
         }
@@ -275,6 +307,65 @@ pub(crate) mod tests {
         assert_eq!(json["budget"]["exampleBudget"], true);
         assert_eq!(json["rules"][0]["exampleRule"], 2);
         assert_eq!(json["rules"][0]["check"]["example"]["items"], json!([1, 2]));
+    }
+
+    #[test]
+    fn distinguishes_null_from_an_absent_check() {
+        let mut json = serde_json::to_value(sample()).unwrap();
+        let rules = json["rules"].as_array_mut().unwrap();
+        let mut missing = rules[0].clone();
+        missing.as_object_mut().unwrap().remove("check");
+        rules[0]["check"] = serde_json::Value::Null;
+        rules.push(missing);
+        let parsed: Rules = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.rules[0].check, Some(serde_json::Value::Null));
+        assert_eq!(parsed.rules[1].check, None);
+        let written = serde_json::to_value(parsed).unwrap();
+        assert_eq!(
+            written["rules"][0].get("check"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(written["rules"][1].get("check"), None);
+    }
+
+    #[test]
+    fn requires_one_line_and_no_padding_in_each_written_field() {
+        let mut rules = sample();
+        let rule = &mut rules.rules[0];
+        rule.title = " 日付\r形式".into();
+        rule.instead = "入力\n形式 ".into();
+        rule.reason = "　記述\r例。".into();
+        rule.bad = "日付\n全般\t".into();
+        rule.good = " YYYY-MM-DD\r形式".into();
+        let error = rules.validate().unwrap_err().to_string();
+        for field in ["title", "instead", "reason", "bad", "good"] {
+            assert!(error.contains(&format!(".{field} に改行")), "{error}");
+            assert!(error.contains(&format!(".{field} の前後に空白")), "{error}");
+        }
+    }
+
+    #[test]
+    fn separates_japanese_and_english_sentences_with_no_extra_trailing_sentence() {
+        let mut rules = sample();
+        for one in [
+            "入力を定義する",
+            "入力を定義する！？",
+            "Use example.com.",
+            "Keep 2.5 minutes.",
+            "Use one example?!",
+        ] {
+            rules.rules[0].reason = one.into();
+            assert!(rules.validate().is_ok(), "{one}");
+        }
+        for mark in ['。', '！', '？', '!', '?', '.'] {
+            rules.rules[0].reason = format!("Write the format{mark} Write an example.");
+            let error = rules.validate().unwrap_err().to_string();
+            assert!(error.contains(".reason は一文"), "{error}");
+        }
+        rules.rules[0].reason = "入力は何か？日付です。".into();
+        assert!(rules.validate().is_err());
+        rules.rules[0].reason = "？".into();
+        assert!(rules.validate().is_err());
     }
 
     #[test]

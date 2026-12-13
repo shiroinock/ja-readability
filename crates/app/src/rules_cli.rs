@@ -32,7 +32,8 @@ pub enum Command {
 
 pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
     let input = io::stdin();
-    let interactive = input.is_terminal();
+    let error = io::stderr();
+    let interactive = input.is_terminal() && error.is_terminal();
     let mut output = io::stdout().lock();
     match command {
         Command::Init { from, force } => init(dirs, &from, force, Local::now(), &mut output),
@@ -45,7 +46,7 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute());
-            if let Some(result) = export_to(
+            export_to(
                 dirs,
                 &dir,
                 home.as_deref(),
@@ -53,13 +54,10 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
                 Terminal {
                     input: input.lock(),
                     output: &mut output,
+                    error: error.lock(),
                     interactive,
                 },
-            )? {
-                for warning in result.warnings {
-                    eprintln!("jr: 警告: {warning}");
-                }
-            }
+            )?;
             Ok(())
         }
     }
@@ -96,9 +94,10 @@ fn check(dirs: &Dirs, output: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-struct Terminal<R, W> {
+struct Terminal<R, W, E> {
     input: R,
     output: W,
+    error: E,
     interactive: bool,
 }
 
@@ -107,7 +106,7 @@ fn export_to(
     claude_dir: &Path,
     home: Option<&Path>,
     yes: bool,
-    mut terminal: Terminal<impl Read, impl Write>,
+    mut terminal: Terminal<impl Read, impl Write, impl Write>,
 ) -> Result<Option<Applied>> {
     let rules = load(dirs)?;
     let plan = export::plan(&rules, claude_dir, dirs, home)?;
@@ -128,6 +127,9 @@ fn export_to(
     )?;
     write!(terminal.output, "{}", plan.diff())?;
     terminal.output.flush()?;
+    for warning in plan.warnings() {
+        writeln!(terminal.error, "jr: 警告: {warning}")?;
+    }
     plan.check()?;
     if !plan.has_writes() {
         return Ok(None);
@@ -140,7 +142,8 @@ fn export_to(
             "書き出しの控えまたは指摘の反映記録を更新します。"
         )?;
     }
-    if !yes && !approve(terminal.input, &mut terminal.output, terminal.interactive)? {
+    terminal.output.flush()?;
+    if !yes && !approve(terminal.input, &mut terminal.error, terminal.interactive)? {
         writeln!(terminal.output, "書き出しを見送りました")?;
         return Ok(None);
     }
@@ -151,13 +154,18 @@ fn export_to(
     for path in &applied.backups {
         writeln!(terminal.output, "バックアップ: {}", path.display())?;
     }
+    for warning in &applied.warnings {
+        if !plan.warnings().contains(warning) {
+            writeln!(terminal.error, "jr: 警告: {warning}")?;
+        }
+    }
     Ok(Some(applied))
 }
 
 fn approve(input: impl Read, output: &mut impl Write, interactive: bool) -> Result<bool> {
     ensure!(
         interactive,
-        "標準入力が端末ではありません。承認する場合は --yes を指定してください"
+        "標準入力または標準エラーが端末ではありません。承認する場合は --yes を指定してください"
     );
     write!(output, "書き出しますか？ [y/N] ")?;
     output.flush()?;
@@ -181,7 +189,8 @@ mod tests {
             "rules": [{
                 "id": "R01", "title": "parseDate", "instead": "Name the expected date format.",
                 "reason": "A caller can construct a valid input.",
-                "bad": "Pass a date.", "good": "Pass a YYYY-MM-DD date."
+                "bad": "Pass a date.", "good": "Pass a YYYY-MM-DD date.",
+                "from": ["2026-01-01-0099"]
             }]
         }"#,
         )
@@ -256,7 +265,7 @@ mod tests {
         assert!(stats.contains("ルール 1 / 10 件、Markdown"));
         assert!(stats.contains("/ 1000 文字"));
 
-        let run_export = |input, interactive, yes, output: &mut Vec<u8>| {
+        let run_export = |input, interactive, yes, output: &mut Vec<u8>, error: &mut Vec<u8>| {
             export_to(
                 &dirs,
                 &target,
@@ -265,39 +274,53 @@ mod tests {
                 Terminal {
                     input,
                     output,
+                    error,
                     interactive,
                 },
             )
         };
+        let mut stderr = Vec::new();
         output.clear();
-        assert!(run_export(&b"y\n"[..], false, false, &mut output).is_err());
+        assert!(run_export(&b"y\n"[..], false, false, &mut output, &mut stderr).is_err());
         assert!(String::from_utf8_lossy(&output).contains("+# 日本語の書き方"));
         assert!(!target.exists());
         assert!(
-            run_export(&b"n\n"[..], true, false, &mut output)
+            run_export(&b"n\n"[..], true, false, &mut output, &mut stderr)
                 .unwrap()
                 .is_none()
         );
         assert!(!target.exists());
+        assert!(String::from_utf8_lossy(&stderr).contains("[y/N]"));
+        assert!(!String::from_utf8_lossy(&output).contains("[y/N]"));
         output.clear();
+        stderr.clear();
         assert!(
-            run_export(&b""[..], false, true, &mut output)
+            run_export(&b""[..], false, true, &mut output, &mut stderr)
                 .unwrap()
                 .is_some()
         );
         assert!(target.join("ja-readability.md").is_file());
-        assert!(!String::from_utf8_lossy(&output).contains("[y/N]"));
+        assert!(!String::from_utf8_lossy(&stderr).contains("[y/N]"));
+        assert_eq!(
+            String::from_utf8_lossy(&stderr)
+                .matches("2026-01-01-0099 に反映")
+                .count(),
+            1
+        );
         output.clear();
+        stderr.clear();
         assert!(
-            run_export(&b""[..], false, false, &mut output)
+            run_export(&b""[..], false, false, &mut output, &mut stderr)
                 .unwrap()
                 .is_none()
         );
         assert!(String::from_utf8_lossy(&output).contains("変わりなし"));
+        assert!(String::from_utf8_lossy(&stderr).contains("2026-01-01-0099 に反映"));
+        assert!(!String::from_utf8_lossy(&stderr).contains("[y/N]"));
 
         std::fs::write(target.join("ja-readability.md"), "手で編集した例\n").unwrap();
         output.clear();
-        let error = run_export(&b""[..], false, true, &mut output)
+        let error = run_export(&b""[..], false, true, &mut output, &mut stderr)
             .unwrap_err()
             .to_string();
         assert!(error.contains("別の名前に移す"));

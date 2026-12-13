@@ -22,6 +22,15 @@ fn persist(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         .tempfile_in(dir)
         .with_context(|| format!("{} に一時ファイルを作れない", dir.display()))?;
     tmp.write_all(bytes)?;
+    if replace {
+        match fs::metadata(path) {
+            Ok(metadata) => tmp.as_file().set_permissions(metadata.permissions())?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("{} の権限を読めない", path.display()));
+            }
+        }
+    }
     tmp.as_file().sync_all()?;
     let saved = if replace {
         tmp.persist(path)

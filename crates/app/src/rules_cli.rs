@@ -188,6 +188,11 @@ fn write_report(output: &mut impl Write, report: &MatrixReport) -> Result<()> {
         }
         writeln!(output)?;
     }
+    writeln!(
+        output,
+        "試験から外した指摘の例 {} 件",
+        report.skipped_finding_examples
+    )?;
     for failure in &report.failures {
         let example = &report.examples[failure.example];
         let kind = if example.good {

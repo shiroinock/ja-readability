@@ -14,6 +14,8 @@ pub struct MatrixReport {
     pub examples: Vec<Example>,
     pub rules: Vec<RuleReport>,
     pub failures: Vec<Failure>,
+    #[serde(default)]
+    pub skipped_finding_examples: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,11 +88,12 @@ pub fn run(
     findings: &Findings,
     mut evaluate: impl FnMut(&Check, &str) -> Outcome,
 ) -> MatrixReport {
-    let (examples, own_examples) = collect_examples(rules, findings);
+    let (examples, own_examples, skipped_finding_examples) = collect_examples(rules, findings);
     let mut report = MatrixReport {
         examples,
         rules: Vec::new(),
         failures: Vec::new(),
+        skipped_finding_examples,
     };
     let mut good_clean = vec![None; report.examples.len()];
     for (rule, (bad_index, _)) in rules.rules.iter().zip(&own_examples) {
@@ -117,7 +120,9 @@ pub fn run(
         };
         for (index, example) in report.examples.iter().enumerate() {
             let outcome = match (&check, row.status) {
-                (Check::Llm, _) | (Check::Unchecked(_), _) => {
+                (Check::Llm, _)
+                | (Check::Unchecked(_), _)
+                | (Check::Textlint { .. }, CheckStatus::Unavailable) => {
                     Outcome::Skipped(row.reason.clone().expect("未実行の理由"))
                 }
                 _ => evaluate(&check, &example.text),
@@ -165,9 +170,13 @@ pub fn run(
     report
 }
 
-fn collect_examples(rules: &Rules, findings: &Findings) -> (Vec<Example>, Vec<(usize, usize)>) {
+fn collect_examples(
+    rules: &Rules,
+    findings: &Findings,
+) -> (Vec<Example>, Vec<(usize, usize)>, usize) {
     let mut examples = Vec::new();
     let mut own = Vec::new();
+    let mut skipped = 0;
     for rule in &rules.rules {
         let bad_index = examples.len();
         add_pair(&mut examples, &rule.id, &rule.bad, &rule.good, None);
@@ -183,15 +192,23 @@ fn collect_examples(rules: &Rules, findings: &Findings) -> (Vec<Example>, Vec<(u
             let (Some(first), Some(last)) = (finding.rounds.first(), finding.rounds.last()) else {
                 continue;
             };
+            if finding.rounds.len() < 2 {
+                skipped += first.comments.len();
+                continue;
+            }
             for comment in &first.comments {
-                let Some(range) = rewritten_range(comment, &first.text, &last.text) else {
+                let good = rewritten_range(comment, &first.text, &last.text)
+                    .map(|range| &last.text[range])
+                    .filter(|text| *text != comment.quote.exact);
+                let Some(good) = good else {
+                    skipped += 1;
                     continue;
                 };
                 add_pair(
                     &mut examples,
                     &rule.id,
                     &comment.quote.exact,
-                    &last.text[range],
+                    good,
                     Some(ExampleSource {
                         finding_id: id.clone(),
                         comment_id: comment.id.clone(),
@@ -200,7 +217,7 @@ fn collect_examples(rules: &Rules, findings: &Findings) -> (Vec<Example>, Vec<(u
             }
         }
     }
-    (examples, own)
+    (examples, own, skipped)
 }
 
 fn add_pair(
@@ -286,11 +303,15 @@ mod tests {
         unavailable.id = "R04".into();
         unavailable.check = Some(json!({"kind":"textlint","rule":"prh"}));
         rules.rules.extend([llm, unavailable]);
+        let mut textlint_calls = 0;
         let report = run(&rules, &findings, |check, text| match check {
             Check::Builtin(check) => {
                 Outcome::Hits(crate::checks::run(check, text, &ChecksConfig::default()))
             }
-            Check::Textlint { .. } => Outcome::Skipped("実行できない例".into()),
+            Check::Textlint { .. } => {
+                textlint_calls += 1;
+                Outcome::Skipped("実行できない例".into())
+            }
             _ => panic!("未対応の検査が呼び出されました"),
         });
         assert_eq!(report.rules[0].own_bad_hit, Some(true));
@@ -299,6 +320,11 @@ mod tests {
         assert_eq!(report.rules[1].own_good_clean, Some(false));
         assert_eq!(report.rules[2].status, CheckStatus::Unsupported);
         assert_eq!(report.rules[3].status, CheckStatus::Unavailable);
+        assert_eq!(textlint_calls, 1);
+        assert_eq!(
+            report.rules[3].outcomes,
+            vec![Outcome::Skipped("実行できない例".into()); report.examples.len()]
+        );
         assert!(
             report
                 .failures
@@ -382,9 +408,33 @@ mod tests {
         assert_eq!(report.examples[3].text, "日付を入力します。");
         assert_eq!(report.rules[0].finding_bad.hits, 1);
         assert_eq!(report.rules[0].finding_bad.total, 1);
+        assert_eq!(report.skipped_finding_examples, 0);
         assert!(report.failures.is_empty());
+        finding.rounds[1].text = format!("新しい行\n{}", finding.rounds[0].text);
+        findings.save(&finding).unwrap();
+        assert!(
+            matches!(collect_examples(&rules, &findings), (examples, _, 1) if examples.len() == 2)
+        );
         finding.rounds[1].text = "移動先を特定できません。".into();
         findings.save(&finding).unwrap();
-        assert_eq!(collect_examples(&rules, &findings).0.len(), 2);
+        assert!(
+            matches!(collect_examples(&rules, &findings), (examples, _, 1) if examples.len() == 2)
+        );
+        finding.rounds.truncate(1);
+        findings.save(&finding).unwrap();
+        let skipped = run(&rules, &findings, |_, text| {
+            Outcome::Hits(crate::checks::run(
+                &Builtin::ArrowOnlyBullet,
+                text,
+                &ChecksConfig::default(),
+            ))
+        });
+        assert!(skipped.failures.is_empty());
+        assert_eq!(skipped.examples.len(), 2);
+        assert_eq!(skipped.rules[0].finding_bad.total, 0);
+        assert_eq!(
+            serde_json::to_value(skipped).unwrap()["skippedFindingExamples"],
+            1
+        );
     }
 }

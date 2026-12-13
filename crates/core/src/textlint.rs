@@ -2,6 +2,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
@@ -52,7 +53,7 @@ pub(crate) fn run(
         Err(error) => return Outcome::Skipped(format!("textlint を実行できません: {error}")),
     };
     let result = (|| -> Result<Vec<Hit>> {
-        let config = configuration(rule, options)?;
+        let config = configuration(rule, options, &std::env::current_dir()?)?;
         let temp = tempfile::tempdir()?;
         let path = temp.path().join(".textlintrc.json");
         fs::write(&path, serde_json::to_vec(&config)?)?;
@@ -85,13 +86,7 @@ pub(crate) fn run(
                 "終了状態 {}",
                 output.status
             );
-            let hits = parse_hits(rule, text, &output.stdout)?;
-            ensure!(
-                output.status.success() || !hits.is_empty(),
-                "終了状態 {} で検査結果がありません",
-                output.status
-            );
-            Ok(hits)
+            parse_hits(rule, text, &output.stdout)
         })();
         if diagnostics.is_empty() {
             result
@@ -105,8 +100,11 @@ pub(crate) fn run(
     }
 }
 
-fn configuration(rule: &str, options: &Map<String, Value>) -> Result<Value> {
-    if let Some(name) = rule
+fn configuration(rule: &str, options: &Map<String, Value>, cwd: &Path) -> Result<Value> {
+    let mut options = Value::Object(options.clone());
+    resolve_option_paths(&mut options, cwd);
+    let normalized = normalize_rule_id(rule);
+    if let Some(name) = normalized
         .strip_prefix("ja-technical-writing/")
         .or_else(|| rule.strip_prefix("preset-ja-technical-writing/"))
     {
@@ -118,8 +116,11 @@ fn configuration(rule: &str, options: &Map<String, Value>) -> Result<Value> {
             .iter()
             .map(|rule| ((*rule).into(), Value::Bool(false)))
             .collect();
-        rules.insert(name.into(), Value::Object(options.clone()));
+        rules.insert(name.into(), options);
         return Ok(json!({"rules":{"preset-ja-technical-writing":rules}}));
+    }
+    if rule == "ja-technical-writing" {
+        return Ok(json!({"rules":{"preset-ja-technical-writing":options}}));
     }
     let valid_name = |name: &str| {
         !name.is_empty()
@@ -136,6 +137,66 @@ fn configuration(rule: &str, options: &Map<String, Value>) -> Result<Value> {
     };
     ensure!(valid, "textlint のルール名を読めません");
     Ok(json!({"rules":{(rule):options}}))
+}
+
+fn resolve_option_paths(value: &mut Value, cwd: &Path) {
+    fn resolve(value: &mut Value, cwd: &Path) {
+        if let Value::String(path) = value
+            && !path.is_empty()
+            && !path.contains("://")
+            && Path::new(path).is_relative()
+        {
+            *path = cwd.join(path.as_str()).to_string_lossy().into_owned();
+        }
+    }
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key == "path" || key.ends_with("Path") || key.ends_with("_path") {
+                    resolve(value, cwd);
+                } else if (key == "paths" || key.ends_with("Paths") || key.ends_with("_paths"))
+                    && let Value::Array(paths) = value
+                {
+                    for path in paths {
+                        resolve(path, cwd);
+                    }
+                }
+                resolve_option_paths(value, cwd);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                resolve_option_paths(value, cwd);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_rule_id(id: &str) -> String {
+    id.split('/')
+        .filter(|part| !part.starts_with('@'))
+        .map(|part| part.strip_prefix("textlint-rule-").unwrap_or(part))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn matches_rule(rule: &str, id: &str) -> bool {
+    if rule == id {
+        return true;
+    }
+    if rule.contains('/') {
+        let rule = rule.strip_prefix("preset-").unwrap_or(rule);
+        let id = id.strip_prefix("preset-").unwrap_or(id);
+        return rule == id;
+    }
+    if rule.starts_with("preset-") || rule == "ja-technical-writing" {
+        let rule = rule.strip_prefix("preset-").unwrap_or(rule);
+        return id
+            .split_once('/')
+            .is_some_and(|(preset, _)| preset.strip_prefix("preset-").unwrap_or(preset) == rule);
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -161,15 +222,14 @@ fn parse_hits(rule: &str, text: &str, output: &[u8]) -> Result<Vec<Hit>> {
     let mut starts = vec![0];
     starts.extend(text.match_indices('\n').map(|(offset, _)| offset + 1));
     let mut hits = Vec::new();
+    let rule = normalize_rule_id(rule);
     for message in files.into_iter().flat_map(|file| file.messages) {
         let id = message
             .rule_id
             .as_deref()
             .filter(|_| !message.fatal)
             .with_context(|| redact(&message.message))?;
-        if rule.trim_start_matches("preset-") != id.trim_start_matches("preset-")
-            && rule != id.strip_prefix("textlint-rule-").unwrap_or(id)
-        {
+        if !matches_rule(&rule, &normalize_rule_id(id)) {
             continue;
         }
         let line = message
@@ -300,6 +360,51 @@ mod tests {
             run("prh", &Map::new(), "例", &ctx),
             Outcome::Skipped("textlint が見つかりません".into())
         );
+    }
+
+    #[test]
+    fn matches_scoped_packages_and_preset_members_and_keeps_other_rules_out() {
+        let output = json!([{"messages":[
+            {"ruleId":"@example/textlint-rule-sample","line":1,"column":1,"message":"単独"},
+            {"ruleId":"@example/textlint-rule-preset-sample/textlint-rule-part","line":1,"column":1,"message":"内訳"},
+            {"ruleId":"preset-sample-other/part","line":1,"column":1,"message":"別"}
+        ]}]);
+        let output = serde_json::to_vec(&output).unwrap();
+        for (selector, expected) in [
+            ("sample", "単独"),
+            ("@example/textlint-rule-sample", "単独"),
+            ("@example/textlint-rule-preset-sample", "内訳"),
+            ("preset-sample/part", "内訳"),
+        ] {
+            let hits = parse_hits(selector, "例", &output).unwrap();
+            assert_eq!(hits.len(), 1, "{selector}");
+            assert_eq!(hits[0].message, expected);
+        }
+        assert_eq!(
+            fake(
+                r#"printf '%s' '[{"messages":[{"ruleId":"preset-ja-technical-writing/max-ten","message":"別の検査"}]}]'; exit 1"#,
+                "例",
+                TEXTLINT_TIMEOUT
+            ),
+            Outcome::Hits(vec![])
+        );
+    }
+
+    #[test]
+    fn resolves_relative_dictionary_paths_against_the_caller_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("example-app");
+        let absolute = temp.path().join("shared.yml");
+        let options = Map::from_iter([
+            ("rulePaths".into(), json!(["rules/example.yml", absolute])),
+            ("example".into(), json!("そのまま")),
+        ]);
+        let config = configuration("prh", &options, &cwd).unwrap();
+        assert_eq!(
+            config["rules"]["prh"]["rulePaths"],
+            json!([cwd.join("rules/example.yml"), absolute])
+        );
+        assert_eq!(config["rules"]["prh"]["example"], "そのまま");
     }
 
     #[test]

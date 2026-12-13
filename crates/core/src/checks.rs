@@ -31,16 +31,34 @@ impl<'a> Prose<'a> {
         let mut fence = None;
         let mut offset = 0;
         let mut inline_start = 0;
+        let mut paragraph = false;
+        let mut list_indent = None;
         for line in text.split_inclusive('\n') {
             let end = offset + line.len();
+            let unindented = line.trim_start_matches([' ', '\t']);
+            let indent = line[..line.len() - unindented.len()]
+                .bytes()
+                .fold(0, |column, byte| {
+                    if byte == b'\t' {
+                        column + (4 - column % 4)
+                    } else {
+                        column + 1
+                    }
+                });
+            let blank = unindented.trim().is_empty();
             let trimmed = line.trim_start_matches([' ', '\t', '>']);
-            let body = bullet_body(trimmed).unwrap_or(trimmed);
+            let bullet = bullet_body(trimmed);
+            let in_list = list_indent.is_some_and(|minimum| indent >= minimum);
+            let indented_code = indent >= 4 && !paragraph && !in_list;
+            let block = non_paragraph_block(unindented);
+            let body = bullet.unwrap_or(trimmed);
             let marker = body.as_bytes().first().copied();
             let width = body
                 .bytes()
                 .take_while(|byte| Some(*byte) == marker)
                 .count();
-            let starts_fence = matches!(marker, Some(b'`' | b'~'))
+            let starts_fence = (indent < 4 || in_list)
+                && matches!(marker, Some(b'`' | b'~'))
                 && width >= 3
                 && (marker != Some(b'`') || !body[width..].contains('`'));
             if let Some((opening, minimum)) = fence {
@@ -49,23 +67,61 @@ impl<'a> Prose<'a> {
                     fence = None;
                 }
                 inline_start = end;
-            } else if starts_fence
-                || line.starts_with("    ")
-                || line.starts_with('\t')
-                || line.trim().is_empty()
-            {
+            } else if starts_fence || indented_code || blank {
                 prose.ignore_inline(inline_start..offset);
                 prose.ignored[offset..end].fill(true);
+                paragraph = false;
                 if starts_fence {
+                    if !in_list {
+                        list_indent = bullet.map(|body| indent + trimmed.len() - body.len());
+                    }
                     fence = marker.map(|marker| (marker, width));
                 }
                 inline_start = end;
+            } else {
+                if !in_list {
+                    list_indent = bullet
+                        .filter(|_| !block)
+                        .map(|body| indent + trimmed.len() - body.len());
+                }
+                paragraph = !block;
             }
             offset = end;
         }
         prose.ignore_inline(inline_start..text.len());
+        prose.ignore_link_destinations();
         prose.ignore_paths();
         prose
+    }
+
+    fn ignore_link_destinations(&mut self) {
+        let mut brackets = 0_usize;
+        let mut skip_to = 0;
+        for (index, ch) in self.text.char_indices() {
+            if index < skip_to || self.ignored[index] {
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    if let Some(next) = self.text[index + 1..].chars().next()
+                        && next.is_ascii_punctuation()
+                    {
+                        skip_to = index + 1 + next.len_utf8();
+                    }
+                }
+                '[' => brackets += 1,
+                ']' if brackets > 0 => {
+                    brackets -= 1;
+                    let start = index + 1;
+                    if let Some(length) = link_destination_len(&self.text[start..]) {
+                        skip_to = start + length;
+                        self.ignored[start..skip_to].fill(true);
+                    }
+                }
+                '\n' if self.text[index + 1..].starts_with('\n') => brackets = 0,
+                _ => {}
+            }
+        }
     }
 
     fn ignore_inline(&mut self, range: Range<usize>) {
@@ -106,7 +162,7 @@ impl<'a> Prose<'a> {
             let rest = &self.text[index..];
             if starts_word
                 && [
-                    "/", "./", "file://", "https://", "http://", "ftp://", "www.",
+                    "/", "./", "../", "file://", "https://", "http://", "ftp://", "www.",
                 ]
                 .iter()
                 .any(|prefix| {
@@ -117,7 +173,10 @@ impl<'a> Prose<'a> {
                 let length = rest
                     .char_indices()
                     .find(|(offset, ch)| {
-                        *offset > 0 && (word_separator(*ch) || self.ignored[index + offset])
+                        *offset > 0
+                            && (!ch.is_ascii()
+                                || word_separator(*ch)
+                                || self.ignored[index + offset])
                     })
                     .map_or(rest.len(), |(end, _)| end);
                 skip_to = index + length;
@@ -125,7 +184,7 @@ impl<'a> Prose<'a> {
                 starts_word = true;
                 continue;
             }
-            starts_word = word_separator(ch);
+            starts_word = !ch.is_ascii() || word_separator(ch);
         }
     }
 
@@ -138,6 +197,52 @@ impl<'a> Prose<'a> {
                 (!self.ignored[index]).then_some((index, ch))
             })
     }
+}
+
+fn non_paragraph_block(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    if trimmed.starts_with('>')
+        || trimmed.trim_start_matches('#').starts_with(' ')
+        || (!trimmed.is_empty() && trimmed.bytes().all(|byte| byte == b'='))
+    {
+        return true;
+    }
+    for marker in ['-', '*', '_'] {
+        if trimmed
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .all(|ch| ch == marker)
+            && trimmed.matches(marker).count() >= 3
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn link_destination_len(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix('(')?;
+    let mut depth = 1;
+    let mut escaped = false;
+    for (index, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 2);
+                }
+            }
+            '\n' => break,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn closing_ticks(mut rest: &str, width: usize) -> Option<usize> {
@@ -383,10 +488,47 @@ mod tests {
 
     #[test]
     fn commas_reset_at_sentence_boundaries_and_skip_code() {
-        let text = "短い、文。\n    無視、無視、無視。\n値、`無視、、`形式、規則？少ない、文。";
+        let text = "短い、文。\n\n    無視、無視、無視。\n値、`無視、、`形式、規則？少ない、文。";
         assert_eq!(
             excerpts(Builtin::CommaCount { max: 1 }, text),
             ["値、`無視、、`形式、規則？"]
+        );
+    }
+
+    #[test]
+    fn skips_adjacent_paths_and_link_destinations_without_skipping_labels() {
+        let text = "先はhttps://example.test/pathです。参照./guide.mdと../tools/example、次はfile:///example-appです。詳しくは[手順](docs/guide.md)か[Guide](docs/guide(v2).md)を参照し、outside と書きます。";
+        assert_eq!(
+            excerpts(
+                Builtin::EnglishOutsideCode {
+                    allow: vec![],
+                    allow_acronyms: false
+                },
+                text
+            ),
+            ["Guide", "outside"]
+        );
+    }
+
+    #[test]
+    fn an_indented_line_continues_a_paragraph_or_list_but_can_start_a_code_block_after_a_break() {
+        let text = "説明\n    paragraphWord\n\n- 項目\n    - nestedWord\n\n    listWord\n\n# 見出し\n    hiddenHeading\n\n説明\n\n    hiddenBlank\n続き visibleWord\n\n- - -\n    hiddenAfterBreak";
+        assert_eq!(
+            excerpts(
+                Builtin::EnglishOutsideCode {
+                    allow: vec![],
+                    allow_acronyms: false
+                },
+                text
+            ),
+            ["paragraphWord", "nestedWord", "listWord", "visibleWord"]
+        );
+        assert_eq!(
+            excerpts(
+                Builtin::ArrowOnlyBullet,
+                "- 項目\n    - 日付 → 値\n\n# 見出し\n    - 無視 → 無視"
+            ),
+            ["日付 → 値"]
         );
     }
 

@@ -120,6 +120,7 @@ fn rules_test_outputs_json_and_exits_only_for_failed_examples() {
             .unwrap();
         assert_eq!(output.status.code(), Some(expected), "{output:?}");
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["skippedFindingExamples"], 0);
         assert_eq!(result["rules"][1]["status"], "unsupported");
         assert_eq!(result["rules"][2]["status"], "unavailable");
         assert_eq!(
@@ -131,6 +132,7 @@ fn rules_test_outputs_json_and_exits_only_for_failed_examples() {
             let text = env.jr().args(["rules", "test"]).output().unwrap();
             assert!(stdout(&text).contains("未対応"));
             assert!(stdout(&text).contains("検査できず"));
+            assert!(stdout(&text).contains("試験から外した指摘の例 0 件"));
             assert!(stdout(&text).contains("0..7 バイト"));
         }
     }

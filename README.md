@@ -95,7 +95,7 @@ jr rules export
 | `$XDG_DATA_HOME/ja-readability/inbox/<id>.json` | 受け箱(画面のアプリが開く物の知らせ) |
 | `$XDG_DATA_HOME/ja-readability/rules/rules.json` | ルールの正本 |
 | `$XDG_DATA_HOME/ja-readability/backups/` | 置き換える前のファイル |
-| `$XDG_STATE_HOME/ja-readability/export.json` | 書き出し先ごとの Markdown のハッシュと版 |
+| `$XDG_STATE_HOME/ja-readability/export.json` | 書き出した Markdown の実体のパスごとのハッシュと版 |
 | `$XDG_CONFIG_HOME/ja-readability/config.toml` | 設定(`[transcript] max_bytes` など) |
 
 **指摘・ルール・会話の写しには、手元のリポジトリの内容が入ります。このリポジトリには入れません**

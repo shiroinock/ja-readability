@@ -62,20 +62,50 @@ fn present_check<'de, D: Deserializer<'de>>(
 }
 
 fn sentence_count(text: &str) -> usize {
-    let mut chars = text.chars().peekable();
+    let mut brackets = Vec::new();
     let mut count = 0;
     let mut has_text = false;
-    while let Some(ch) = chars.next() {
-        if matches!(ch, '。' | '！' | '？' | '!' | '?')
-            || (ch == '.' && chars.peek().is_none_or(|next| next.is_whitespace()))
+    for (index, ch) in text.char_indices() {
+        let closing = match ch {
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '【' => Some('】'),
+            '〔' => Some('〕'),
+            '(' => Some(')'),
+            '（' => Some('）'),
+            _ => None,
+        };
+        if let Some(closing) = closing {
+            brackets.push(closing);
+        } else if brackets.last() == Some(&ch) {
+            brackets.pop();
+        } else if brackets.is_empty()
+            && (matches!(ch, '。' | '！' | '？' | '!' | '?')
+                || (ch == '.' && english_sentence_end(&text[index + 1..])))
         {
             count += usize::from(has_text);
             has_text = false;
-        } else if !ch.is_whitespace() {
+        } else if !ch.is_whitespace() && !matches!(ch, '」' | '』' | '】' | '〕' | ')' | '）')
+        {
             has_text = true;
         }
     }
     count + usize::from(has_text)
+}
+
+fn english_sentence_end(after: &str) -> bool {
+    let trimmed = after.trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if after.len() == trimmed.len() {
+        return false;
+    }
+    let mut word = trimmed.chars().take_while(char::is_ascii_alphabetic);
+    word.next().is_some_and(|first| {
+        first.is_ascii_uppercase()
+            && (word.clone().next().is_none() || word.any(|ch| ch.is_ascii_lowercase()))
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -353,6 +383,14 @@ pub(crate) mod tests {
             "Use example.com.",
             "Keep 2.5 minutes.",
             "Use one example?!",
+            "「なぜ？」と聞かれずに済む。",
+            "「なぜ？（詳しく！）」と聞かれずに済む。",
+            "例『入力？』と【形式！】と〔値。〕を示せる。",
+            "Use a format, e.g. YYYY-MM-DD.",
+            "Use a delimiter (e.g. a hyphen!).",
+            "Use a date, i.e. 2026-01-01.",
+            "Show a date, an offset, etc. in the example.",
+            "『入力を決める。』",
         ] {
             rules.rules[0].reason = one.into();
             assert!(rules.validate().is_ok(), "{one}");
@@ -363,6 +401,8 @@ pub(crate) mod tests {
             assert!(error.contains(".reason は一文"), "{error}");
         }
         rules.rules[0].reason = "入力は何か？日付です。".into();
+        assert!(rules.validate().is_err());
+        rules.rules[0].reason = "Use a delimiter (e.g. a hyphen!). Add an example.".into();
         assert!(rules.validate().is_err());
         rules.rules[0].reason = "？".into();
         assert!(rules.validate().is_err());

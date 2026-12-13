@@ -39,9 +39,13 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
         Command::Init { from, force } => init(dirs, &from, force, Local::now(), &mut output),
         Command::Check => check(dirs, &mut output),
         Command::Export { claude_dir, yes } => {
-            let dir = match claude_dir {
-                Some(dir) => dir,
-                None => crate::claude_config_dir()?,
+            let default_dir = crate::claude_config_dir();
+            let (dir, default_dir) = match claude_dir {
+                Some(dir) => (dir, default_dir.ok()),
+                None => {
+                    let default_dir = default_dir?;
+                    (default_dir.clone(), Some(default_dir))
+                }
             };
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -50,6 +54,7 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
                 dirs,
                 &dir,
                 home.as_deref(),
+                default_dir.as_deref(),
                 yes,
                 Terminal {
                     input: input.lock(),
@@ -105,11 +110,12 @@ fn export_to(
     dirs: &Dirs,
     claude_dir: &Path,
     home: Option<&Path>,
+    default_dir: Option<&Path>,
     yes: bool,
     mut terminal: Terminal<impl Read, impl Write, impl Write>,
 ) -> Result<Option<Applied>> {
     let rules = load(dirs)?;
-    let plan = export::plan(&rules, claude_dir, dirs, home)?;
+    let plan = export::plan_with_default(&rules, claude_dir, dirs, home, default_dir)?;
     let markdown = match plan.markdown_action() {
         MarkdownAction::Create => "新規",
         MarkdownAction::Unchanged => "変わりなし",
@@ -270,6 +276,7 @@ mod tests {
                 &dirs,
                 &target,
                 Some(temp.path()),
+                Some(&target),
                 yes,
                 Terminal {
                     input,

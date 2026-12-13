@@ -212,52 +212,196 @@ fn resolve_output(path: &Path) -> Result<PathBuf> {
     }
 }
 
+fn load_record(path: &Path) -> Result<(Option<Vec<u8>>, ExportRecord)> {
+    let bytes = read_optional(path)?;
+    let Some(contents) = &bytes else {
+        return Ok((None, ExportRecord::default()));
+    };
+    let json: serde_json::Value = serde_json::from_slice(contents)?;
+    ensure!(
+        json.get(MARKDOWN).is_some() || json.get("destinations").is_some(),
+        "書き出しの控えの形が合いません"
+    );
+    Ok((bytes, serde_json::from_value(json)?))
+}
+
+fn default_has_legacy_output(default_dir: Option<&Path>, current: &Path, hash: &str) -> bool {
+    let Some(dir) = default_dir else {
+        return false;
+    };
+    let Ok(path) = resolve_output(&dir.join(MARKDOWN)) else {
+        // 既定の書き出し先を確認できなければ、旧形式の控えを残す。
+        return true;
+    };
+    path != current
+        && read_optional(&path).map_or(true, |bytes| {
+            bytes.is_some_and(|bytes| sha256(&bytes) == hash)
+        })
+}
+
+fn classify_imports(
+    text: &str,
+    expected: &str,
+    claude_dir: &Path,
+) -> (ImportAction, Option<(u8, usize)>) {
+    let (mut exact, mut similar) = (0, false);
+    let mut scan = |text: &str| {
+        for token in import_tokens(text) {
+            if !token.to_ascii_lowercase().contains("ja-readability") {
+                continue;
+            }
+            let path = Path::new(&token[1..]);
+            let same_absolute_path = path.is_absolute()
+                && path.file_name().is_some_and(|name| name == MARKDOWN)
+                && path
+                    .parent()
+                    .and_then(|parent| normalize_dir(parent).ok())
+                    .as_deref()
+                    == Some(claude_dir);
+            if token == expected || same_absolute_path {
+                exact += 1;
+            } else {
+                similar = true;
+            }
+        }
+    };
+    let mut fence = None;
+    let mut start = 0;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() {
+            let count = trimmed.bytes().take_while(|byte| *byte == marker).count();
+            match fence {
+                None if count >= 3 && (marker != b'`' || !trimmed[count..].contains('`')) => {
+                    scan(&text[start..offset]);
+                    fence = Some((marker, count));
+                }
+                Some((opening, width))
+                    if marker == opening
+                        && count >= width
+                        && trimmed[count..].trim().is_empty() =>
+                {
+                    fence = None;
+                    start = offset + line.len();
+                }
+                _ => {}
+            }
+        }
+        offset += line.len();
+    }
+    if fence.is_none() {
+        scan(&text[start..]);
+    }
+    let action = if similar || exact > 1 {
+        ImportAction::Conflict
+    } else if exact == 1 {
+        ImportAction::Ok
+    } else {
+        ImportAction::Append
+    };
+    (action, fence)
+}
+
+fn import_tokens(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        while let Some(start) = text.find(['@', '`']) {
+            text = &text[start..];
+            if text.starts_with('@') {
+                let end = text
+                    .find(|ch: char| ch.is_whitespace() || ch == '`')
+                    .unwrap_or(text.len());
+                let (token, rest) = text.split_at(end);
+                text = rest;
+                return Some(token);
+            }
+            let width = text.bytes().take_while(|byte| *byte == b'`').count();
+            text = &text[width..];
+            let mut remainder = text;
+            while let Some(start) = remainder.find('`') {
+                remainder = &remainder[start..];
+                let count = remainder.bytes().take_while(|byte| *byte == b'`').count();
+                remainder = &remainder[count..];
+                if count == width {
+                    text = remainder;
+                    break;
+                }
+            }
+        }
+        None
+    })
+}
+
 pub fn plan(rules: &Rules, claude_dir: &Path, dirs: &Dirs, home: Option<&Path>) -> Result<Plan> {
+    let default_dir = home.map(|home| home.join(".claude"));
+    plan_with_default(rules, claude_dir, dirs, home, default_dir.as_deref())
+}
+
+pub fn plan_with_default(
+    rules: &Rules,
+    claude_dir: &Path,
+    dirs: &Dirs,
+    home: Option<&Path>,
+    default_dir: Option<&Path>,
+) -> Result<Plan> {
     rules.validate()?;
     let requested_dir = std::path::absolute(claude_dir)?;
-    let default_dir = home.is_some_and(|home| requested_dir == home.join(".claude"));
     let claude_dir = normalize_dir(&requested_dir)?;
-    let destination = claude_dir
-        .to_str()
-        .context("書き出し先は UTF-8 で指定してください")?;
     let markdown_link = requested_dir.join(MARKDOWN);
     let claude_link = requested_dir.join(CLAUDE);
     let markdown_path = resolve_output(&markdown_link)?;
     let claude_path = resolve_output(&claude_link)?;
+    let destination = markdown_path
+        .to_str()
+        .context("書き出し先は UTF-8 で指定してください")?;
     ensure!(
         markdown_path != claude_path,
         "ja-readability.md と CLAUDE.md の書き出し先が同じです"
     );
-    let import_target = if default_dir {
+    let home_dir = home.and_then(|home| normalize_dir(&home.join(".claude")).ok());
+    let import_path = claude_dir.join(MARKDOWN);
+    let import_target = if home_dir.as_ref() == Some(&claude_dir) {
         "~/.claude/ja-readability.md"
     } else {
-        markdown_link
+        import_path
             .to_str()
             .context("読み込み行に使うパスは UTF-8 で指定してください")?
     };
     ensure!(
-        !import_target.contains(['\r', '\n']),
-        "読み込み行に使うパスには改行を入れられません"
+        !import_target.contains(|ch: char| ch.is_whitespace() || ch == '`'),
+        "読み込み行に使うパスには空白やバッククォートを入れられません"
     );
     let import_line = format!("@{import_target}");
 
     let state_path = dirs.state.join("export.json");
-    let state_before = read_optional(&state_path)?;
-    let mut state: ExportRecord = state_before
-        .as_deref()
-        .and_then(|bytes| serde_json::from_slice(bytes).ok())
-        .unwrap_or_default();
+    let (state_before, mut state) =
+        load_record(&state_path).context("export.json を別の名前に移してからやり直してください")?;
     let next = render_markdown(rules).into_bytes();
     let markdown_before = read_optional(&markdown_path)?;
     let old_hash = markdown_before.as_deref().map(sha256);
-    // 旧形式には書き出し先が無い。ハッシュが一致する場合に控えを引き継ぐ。
-    let migrate = !state.destinations.contains_key(destination)
-        && state
-            .markdown
-            .as_ref()
-            .is_some_and(|entry| Some(&entry.sha256) == old_hash.as_ref());
-    let legacy = if migrate { state.markdown.take() } else { None };
-    let previous = state.destinations.get(destination).or(legacy.as_ref());
+    let previous = state.destinations.get(destination);
+    let old_dir_key = claude_dir.to_str();
+    let directory_record = old_dir_key.filter(|_| previous.is_none()).filter(|key| {
+        state
+            .destinations
+            .get(*key)
+            .is_some_and(|entry| Some(&entry.sha256) == old_hash.as_ref())
+    });
+    let legacy = previous.is_none()
+        && directory_record.is_none()
+        && state.markdown.as_ref().is_some_and(|entry| {
+            Some(&entry.sha256) == old_hash.as_ref()
+                && !default_has_legacy_output(default_dir, &markdown_path, &entry.sha256)
+        });
+    let previous = previous
+        .or_else(|| directory_record.and_then(|key| state.destinations.get(key)))
+        .or_else(|| {
+            if legacy {
+                state.markdown.as_ref()
+            } else {
+                None
+            }
+        });
     let markdown_action = match &markdown_before {
         None => MarkdownAction::Create,
         Some(old) if *old == next => MarkdownAction::Unchanged,
@@ -276,6 +420,12 @@ pub fn plan(rules: &Rules, claude_dir: &Path, dirs: &Dirs, home: Option<&Path>) 
     let state_replacement = if state.destinations.get(destination) == Some(&entry) {
         None
     } else {
+        if let Some(key) = directory_record {
+            state.destinations.remove(key);
+        }
+        if legacy {
+            state.markdown = None;
+        }
         state.destinations.insert(destination.to_owned(), entry);
         let mut bytes = serde_json::to_vec_pretty(&state)?;
         bytes.push(b'\n');
@@ -290,20 +440,9 @@ pub fn plan(rules: &Rules, claude_dir: &Path, dirs: &Dirs, home: Option<&Path>) 
 
     let claude_before = read_optional(&claude_path)?;
     let before = claude_before.as_deref().unwrap_or_default();
-    let mut exact = 0;
-    let mut similar = false;
-    for line in String::from_utf8_lossy(before).lines() {
-        if line == import_line {
-            exact += 1;
-        } else if line.starts_with('@') && line.to_ascii_lowercase().contains("ja-readability") {
-            similar = true;
-        }
-    }
-    let (import_action, replacement) = if similar || exact > 1 {
-        (ImportAction::Conflict, None)
-    } else if exact == 1 {
-        (ImportAction::Ok, None)
-    } else {
+    let (import_action, open_fence) =
+        classify_imports(&String::from_utf8_lossy(before), &import_line, &claude_dir);
+    let replacement = if import_action == ImportAction::Append {
         let mut appended = before.to_vec();
         let eol: &[u8] = if before
             .split_inclusive(|byte| *byte == b'\n')
@@ -317,9 +456,15 @@ pub fn plan(rules: &Rules, claude_dir: &Path, dirs: &Dirs, home: Option<&Path>) 
         if !before.is_empty() && !before.ends_with(b"\n") {
             appended.extend_from_slice(eol);
         }
+        if let Some((marker, width)) = open_fence {
+            appended.extend(std::iter::repeat_n(marker, width));
+            appended.extend_from_slice(eol);
+        }
         appended.extend_from_slice(import_line.as_bytes());
         appended.extend_from_slice(eol);
-        (ImportAction::Append, Some(appended))
+        Some(appended)
+    } else {
+        None
     };
     let claude = FilePlan {
         path: claude_path,
@@ -522,9 +667,36 @@ mod tests {
         );
         let record: serde_json::Value =
             serde_json::from_slice(&fs::read(dirs.state.join("export.json")).unwrap()).unwrap();
-        let entry = &record["destinations"][target.canonicalize().unwrap().to_str().unwrap()];
+        let markdown = target.join(MARKDOWN).canonicalize().unwrap();
+        let entry = &record["destinations"][markdown.to_str().unwrap()];
         assert_eq!(entry["sha256"], sha256(render_markdown(&rules).as_bytes()));
         assert_eq!(entry["rulesVersion"], 2);
+    }
+
+    #[test]
+    fn migrates_a_directory_keyed_record_to_the_markdown_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let target = temp.path().join("example-claude");
+        let mut rules = sample();
+        fs::create_dir_all(&dirs.state).unwrap();
+        fs::create_dir(&target).unwrap();
+        let old = render_markdown(&rules);
+        fs::write(target.join(MARKDOWN), &old).unwrap();
+        let directory = target.canonicalize().unwrap();
+        let path = dirs.state.join("export.json");
+        fs::write(&path, serde_json::json!({"destinations": {
+            (directory.to_str().unwrap()): {"sha256": sha256(old.as_bytes()), "rulesVersion": 1, "example": true}
+        }}).to_string()).unwrap();
+        rules.version = 2;
+        let update = plan(&rules, &target, &dirs, None).unwrap();
+        assert_eq!(update.markdown_action(), MarkdownAction::Replace);
+        apply(&update, fixed_time()).unwrap();
+        let record = load_record(&path).unwrap().1;
+        assert_eq!(record.destinations.len(), 1);
+        let entry = &record.destinations[directory.join(MARKDOWN).to_str().unwrap()];
+        assert_eq!(entry.rules_version, 2);
+        assert_eq!(entry.extra["example"], true);
     }
 
     #[test]
@@ -554,12 +726,15 @@ mod tests {
     fn migrates_a_legacy_record_and_preserves_its_extra_fields() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = dirs(temp.path());
-        let target = temp.path().join("example-claude");
+        let target = temp.path().join(".claude");
+        let other = temp.path().join("example-claude");
         let mut rules = sample();
         fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&other).unwrap();
         fs::create_dir_all(&dirs.state).unwrap();
         let old = render_markdown(&rules);
         fs::write(target.join(MARKDOWN), &old).unwrap();
+        fs::write(other.join(MARKDOWN), &old).unwrap();
         let record_path = dirs.state.join("export.json");
         let old_state = serde_json::json!({
             (MARKDOWN): {"sha256": sha256(old.as_bytes()), "rulesVersion": 1, "exampleEntry": true},
@@ -567,12 +742,16 @@ mod tests {
         });
         fs::write(&record_path, old_state.to_string()).unwrap();
         rules.version = 2;
-        let update = plan(&rules, &target, &dirs, None).unwrap();
+        let other_plan = plan(&rules, &other, &dirs, Some(temp.path())).unwrap();
+        assert_eq!(other_plan.markdown_action(), MarkdownAction::HandEdited);
+        assert!(apply(&other_plan, fixed_time()).is_err());
+        let update = plan(&rules, &target, &dirs, Some(temp.path())).unwrap();
         assert_eq!(update.markdown_action(), MarkdownAction::Replace);
         apply(&update, fixed_time()).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(record_path).unwrap()).unwrap();
-        let entry = &saved["destinations"][target.canonicalize().unwrap().to_str().unwrap()];
+        let markdown = target.join(MARKDOWN).canonicalize().unwrap();
+        let entry = &saved["destinations"][markdown.to_str().unwrap()];
         assert_eq!(saved["exampleRoot"], 1);
         assert_eq!(entry["exampleEntry"], true);
         assert_eq!(entry["rulesVersion"], 2);
@@ -587,18 +766,42 @@ mod tests {
         apply(&plan(&rules, &target, &dirs, None).unwrap(), fixed_time()).unwrap();
         rules.version = 2;
         fs::write(target.join(MARKDOWN), render_markdown(&rules)).unwrap();
-        for damaged in [None, Some("{ 読めない控え")] {
-            if let Some(contents) = damaged {
-                fs::write(dirs.state.join("export.json"), contents).unwrap();
-            }
-            let repair = plan(&rules, &target, &dirs, None).unwrap();
-            assert_eq!(repair.markdown_action(), MarkdownAction::Unchanged);
-            assert!(repair.diff().is_empty());
-            let applied = apply(&repair, fixed_time()).unwrap();
-            assert_eq!(applied.written, [dirs.state.join("export.json")]);
-            assert!(applied.backups.is_empty());
-            assert!(!plan(&rules, &target, &dirs, None).unwrap().has_writes());
+        let repair = plan(&rules, &target, &dirs, None).unwrap();
+        assert_eq!(repair.markdown_action(), MarkdownAction::Unchanged);
+        assert!(repair.diff().is_empty());
+        let applied = apply(&repair, fixed_time()).unwrap();
+        assert_eq!(applied.written, [dirs.state.join("export.json")]);
+        assert!(applied.backups.is_empty());
+        assert!(!plan(&rules, &target, &dirs, None).unwrap().has_writes());
+    }
+
+    #[test]
+    fn refuses_invalid_export_records_even_if_the_markdown_is_identical() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let target = temp.path().join("example-claude");
+        let rules = sample();
+        fs::create_dir_all(&dirs.state).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join(MARKDOWN), render_markdown(&rules)).unwrap();
+        let path = dirs.state.join("export.json");
+        for invalid in ["{", "{}", r#"{"destinations":{"example":{"sha256":1}}}"#] {
+            fs::write(&path, invalid).unwrap();
+            let error = plan(&rules, &target, &dirs, None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("export.json を別の名前に移してからやり直してください"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
         }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let error = plan(&rules, &target, &dirs, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("export.json を別の名前に移してからやり直してください"));
+        assert!(!target.join(CLAUDE).exists());
     }
 
     #[test]
@@ -640,12 +843,25 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         let rules = sample();
         let path = target.join(CLAUDE);
-        let line = format!("@{}", target.join(MARKDOWN).display());
+        let line = format!(
+            "@{}",
+            target.canonicalize().unwrap().join(MARKDOWN).display()
+        );
         for (text, expected) in [
             ("# 設定".into(), ImportAction::Append),
             (format!("{line}\r\n"), ImportAction::Ok),
             (format!("{line}\n{line}\n"), ImportAction::Conflict),
-            (format!(" {line}\n"), ImportAction::Append),
+            (format!("    {line}\n"), ImportAction::Ok),
+            (format!("- {line}\n"), ImportAction::Ok),
+            (format!("読み込み {line} を追加。\n"), ImportAction::Ok),
+            (format!("`{line}`\n"), ImportAction::Append),
+            (format!("``例 ` {line} ``\n"), ImportAction::Append),
+            (format!("```md\n{line}\n```\n"), ImportAction::Append),
+            (format!("~~~\n{line}\n~~~\n{line}\n"), ImportAction::Ok),
+            (
+                format!("```\n{line}\n```\n@./ja-readability\n"),
+                ImportAction::Conflict,
+            ),
             (
                 "ja-readability.md の説明です。".into(),
                 ImportAction::Append,
@@ -676,6 +892,22 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&output.backups[0]).unwrap(),
             "# ja-readability.md の説明"
+        );
+        fs::write(&path, format!("```{line}```\n")).unwrap();
+        let inline = plan(&rules, &target, &dirs, None).unwrap();
+        assert!(inline.diff().contains(&format!("+{line}\n")));
+        assert!(!inline.diff().contains("+```\n"));
+        fs::write(&path, format!("```md\n{line}")).unwrap();
+        let planned = plan(&rules, &target, &dirs, None).unwrap();
+        assert_eq!(planned.import_action(), ImportAction::Append);
+        apply(&planned, fixed_time()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("```md\n{line}\n```\n{line}\n")
+        );
+        assert_eq!(
+            plan(&rules, &target, &dirs, None).unwrap().import_action(),
+            ImportAction::Ok
         );
     }
 
@@ -716,7 +948,10 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(&claude).unwrap(),
-            format!("# 設定の更新\n@{}\n", target.join(MARKDOWN).display())
+            format!(
+                "# 設定の更新\n@{}\n",
+                target.canonicalize().unwrap().join(MARKDOWN).display()
+            )
         );
         assert_eq!(
             fs::metadata(markdown).unwrap().permissions().mode() & 0o777,
@@ -724,6 +959,48 @@ mod tests {
         );
         assert!(target.join(MARKDOWN).is_symlink());
         assert!(target.join(CLAUDE).is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shares_the_import_across_directory_aliases_and_the_record_across_file_links() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let first = temp.path().join("example-first");
+        let alias = temp.path().join("example-alias");
+        let second = temp.path().join("example-second");
+        let mut rules = sample();
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        symlink(&first, &alias).unwrap();
+        apply(&plan(&rules, &alias, &dirs, None).unwrap(), fixed_time()).unwrap();
+        let unchanged = plan(&rules, &first, &dirs, None).unwrap();
+        assert_eq!(unchanged.import_action(), ImportAction::Ok);
+        assert!(!unchanged.has_writes());
+        // 前の版が別名のフォルダーで書いた読み込み行も同じパスとして数える。
+        fs::write(
+            first.join(CLAUDE),
+            format!("@{}\n", alias.join(MARKDOWN).display()),
+        )
+        .unwrap();
+        assert_eq!(
+            plan(&rules, &first, &dirs, None).unwrap().import_action(),
+            ImportAction::Ok
+        );
+        symlink(first.join(MARKDOWN), second.join(MARKDOWN)).unwrap();
+        rules.version = 2;
+        let via_link = plan(&rules, &second, &dirs, None).unwrap();
+        assert_eq!(via_link.markdown_action(), MarkdownAction::Replace);
+        apply(&via_link, fixed_time()).unwrap();
+        assert!(!plan(&rules, &first, &dirs, None).unwrap().has_writes());
+        let record = load_record(&dirs.state.join("export.json")).unwrap().1;
+        assert_eq!(record.destinations.len(), 1);
+        let markdown = first.join(MARKDOWN).canonicalize().unwrap();
+        assert_eq!(
+            record.destinations[markdown.to_str().unwrap()].rules_version,
+            2
+        );
     }
 
     #[cfg(unix)]

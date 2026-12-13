@@ -47,7 +47,7 @@ pub const CHECKS_CLEAN: &str = "○ 無事";
 pub const CHECKS_FALSE_POSITIVE: &str = "× 引っかかった";
 pub const CHECKS_NO_FAILURES: &str = "落ちた例はありません";
 pub const CHECKS_NO_HIT: &str = "悪い例を検出できませんでした";
-pub const CHECKS_FIX: &str = "例やルールを見直すか、許可リストに語を足してください。";
+pub const CHECKS_FIX: &str = "例やルールを見直してください。";
 
 pub fn checks_failed(count: usize) -> String {
     format!("落ちた {count}")

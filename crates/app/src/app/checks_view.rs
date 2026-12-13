@@ -201,7 +201,8 @@ impl ChecksView {
                 .failures
                 .iter()
                 .any(|failure| concerns(matrix, failure, &row.rule_id));
-            let judge_tone = if failed {
+            // 検査できなかった・未対応のルールは、他のルールの検出が絡んでも赤にしない。
+            let judge_tone = if row.status == CheckStatus::Checked && failed {
                 Tone::Danger
             } else if row.status == CheckStatus::Checked {
                 Tone::Info

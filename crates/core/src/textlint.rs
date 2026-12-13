@@ -48,12 +48,12 @@ pub(crate) fn run(
     let program = match ctx.runner.resolve(program) {
         Ok(program) => program,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Outcome::Skipped("textlint が見つかりません".into());
+            return Outcome::Unavailable("textlint が見つかりません".into());
         }
-        Err(error) => return Outcome::Skipped(format!("textlint を実行できません: {error}")),
+        Err(error) => return Outcome::Unavailable(format!("textlint を実行できません: {error}")),
     };
-    let result = (|| -> Result<Vec<Hit>> {
-        let config = configuration(rule, options, &std::env::current_dir()?)?;
+    let result = (|| -> Result<Outcome> {
+        let config = configuration(rule, options, ctx.rules_dir)?;
         let temp = tempfile::tempdir()?;
         let path = temp.path().join(".textlintrc.json");
         fs::write(&path, serde_json::to_vec(&config)?)?;
@@ -75,6 +75,11 @@ pub(crate) fn run(
                 Ok(output) => output,
                 Err(RunError::Timeout) => bail!("textlint の実行が時間切れになりました"),
                 Err(RunError::Cancelled) => bail!("textlint の実行が中止されました"),
+                Err(RunError::Spawn(error)) => {
+                    return Ok(Outcome::Unavailable(format!(
+                        "textlint を起動できません: {error}"
+                    )));
+                }
                 Err(RunError::Io(error)) => return Err(error.into()),
             };
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -86,7 +91,7 @@ pub(crate) fn run(
                 "終了状態 {}",
                 output.status
             );
-            parse_hits(rule, text, &output.stdout)
+            parse_hits(rule, text, &output.stdout).map(Outcome::Hits)
         })();
         if diagnostics.is_empty() {
             result
@@ -95,18 +100,18 @@ pub(crate) fn run(
         }
     })();
     match result {
-        Ok(hits) => Outcome::Hits(hits),
+        Ok(outcome) => outcome,
         Err(error) => Outcome::Skipped(format!("textlint が失敗しました: {error:#}")),
     }
 }
 
-fn configuration(rule: &str, options: &Map<String, Value>, cwd: &Path) -> Result<Value> {
+fn configuration(rule: &str, options: &Map<String, Value>, rules_dir: &Path) -> Result<Value> {
     let mut options = Value::Object(options.clone());
-    resolve_option_paths(&mut options, cwd);
+    resolve_option_paths(&mut options, rules_dir);
     let normalized = normalize_rule_id(rule);
     if let Some(name) = normalized
         .strip_prefix("ja-technical-writing/")
-        .or_else(|| rule.strip_prefix("preset-ja-technical-writing/"))
+        .or_else(|| normalized.strip_prefix("preset-ja-technical-writing/"))
     {
         ensure!(
             TECHNICAL_RULES.contains(&name),
@@ -119,7 +124,10 @@ fn configuration(rule: &str, options: &Map<String, Value>, cwd: &Path) -> Result
         rules.insert(name.into(), options);
         return Ok(json!({"rules":{"preset-ja-technical-writing":rules}}));
     }
-    if rule == "ja-technical-writing" {
+    if matches!(
+        normalized.as_str(),
+        "ja-technical-writing" | "preset-ja-technical-writing"
+    ) {
         return Ok(json!({"rules":{"preset-ja-technical-writing":options}}));
     }
     let valid_name = |name: &str| {
@@ -139,34 +147,42 @@ fn configuration(rule: &str, options: &Map<String, Value>, cwd: &Path) -> Result
     Ok(json!({"rules":{(rule):options}}))
 }
 
-fn resolve_option_paths(value: &mut Value, cwd: &Path) {
-    fn resolve(value: &mut Value, cwd: &Path) {
+fn resolve_option_paths(value: &mut Value, rules_dir: &Path) {
+    fn resolve(value: &mut Value, rules_dir: &Path) {
         if let Value::String(path) = value
             && !path.is_empty()
             && !path.contains("://")
+            && !path.contains(['*', '?', '[', '{', '!'])
             && Path::new(path).is_relative()
         {
-            *path = cwd.join(path.as_str()).to_string_lossy().into_owned();
+            *path = rules_dir.join(path.as_str()).to_string_lossy().into_owned();
         }
     }
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
-                if key == "path" || key.ends_with("Path") || key.ends_with("_path") {
-                    resolve(value, cwd);
-                } else if (key == "paths" || key.ends_with("Paths") || key.ends_with("_paths"))
-                    && let Value::Array(paths) = value
+                if matches!(key.as_str(), "path" | "paths")
+                    || key.ends_with("Path")
+                    || key.ends_with("Paths")
+                    || key.ends_with("_path")
+                    || key.ends_with("_paths")
                 {
-                    for path in paths {
-                        resolve(path, cwd);
+                    if let Value::Array(paths) = value {
+                        if paths.iter().all(Value::is_string) {
+                            for path in paths {
+                                resolve(path, rules_dir);
+                            }
+                        }
+                    } else {
+                        resolve(value, rules_dir);
                     }
                 }
-                resolve_option_paths(value, cwd);
+                resolve_option_paths(value, rules_dir);
             }
         }
         Value::Array(values) => {
             for value in values {
-                resolve_option_paths(value, cwd);
+                resolve_option_paths(value, rules_dir);
             }
         }
         _ => {}
@@ -292,6 +308,7 @@ mod tests {
         let ctx = Context {
             config: &ChecksConfig::default(),
             runner: &runner,
+            rules_dir: temp.path(),
             textlint: Some(bin.as_os_str()),
             timeout,
         };
@@ -353,12 +370,23 @@ mod tests {
         let ctx = Context {
             config: &ChecksConfig::default(),
             runner: &runner,
+            rules_dir: temp.path(),
             textlint: None,
             timeout: TEXTLINT_TIMEOUT,
         };
         assert_eq!(
             run("prh", &Map::new(), "例", &ctx),
-            Outcome::Skipped("textlint が見つかりません".into())
+            Outcome::Unavailable("textlint が見つかりません".into())
+        );
+        let bin = temp.path().join("broken-textlint");
+        fs::write(&bin, "#!/example-missing-interpreter\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let ctx = Context {
+            textlint: Some(bin.as_os_str()),
+            ..ctx
+        };
+        assert!(
+            matches!(run("prh", &Map::new(), "例", &ctx), Outcome::Unavailable(reason) if reason.contains("起動"))
         );
     }
 
@@ -391,20 +419,64 @@ mod tests {
     }
 
     #[test]
-    fn resolves_relative_dictionary_paths_against_the_caller_directory() {
+    fn resolves_paths_against_the_rules_directory_and_preserves_globs() {
         let temp = tempfile::tempdir().unwrap();
-        let cwd = temp.path().join("example-app");
+        let rules_dir = temp.path().join("rules");
         let absolute = temp.path().join("shared.yml");
         let options = Map::from_iter([
-            ("rulePaths".into(), json!(["rules/example.yml", absolute])),
+            (
+                "rulePaths".into(),
+                json!([
+                    "example.yml",
+                    absolute,
+                    "*.yml",
+                    "file?.yml",
+                    "[ab].yml",
+                    "{a,b}.yml",
+                    "!hidden.yml"
+                ]),
+            ),
+            ("mixedPaths".into(), json!(["other.yml", false])),
+            ("singlePath".into(), json!("single.yml")),
             ("example".into(), json!("そのまま")),
         ]);
-        let config = configuration("prh", &options, &cwd).unwrap();
+        let config = configuration("prh", &options, &rules_dir).unwrap();
         assert_eq!(
             config["rules"]["prh"]["rulePaths"],
-            json!([cwd.join("rules/example.yml"), absolute])
+            json!([
+                rules_dir.join("example.yml"),
+                absolute,
+                "*.yml",
+                "file?.yml",
+                "[ab].yml",
+                "{a,b}.yml",
+                "!hidden.yml"
+            ])
         );
         assert_eq!(config["rules"]["prh"]["example"], "そのまま");
+        assert_eq!(
+            config["rules"]["prh"]["mixedPaths"],
+            json!(["other.yml", false])
+        );
+        assert_eq!(
+            config["rules"]["prh"]["singlePath"],
+            json!(rules_dir.join("single.yml"))
+        );
+    }
+
+    #[test]
+    fn configures_a_normalized_preset_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let options = Map::from_iter([("max".into(), json!(2))]);
+        let config = configuration(
+            "textlint-rule-preset-ja-technical-writing/max-ten",
+            &options,
+            temp.path(),
+        )
+        .unwrap();
+        let preset = &config["rules"]["preset-ja-technical-writing"];
+        assert_eq!(preset["max-ten"], json!({"max":2}));
+        assert_eq!(preset["sentence-length"], false);
     }
 
     #[test]
@@ -418,6 +490,7 @@ mod tests {
         let ctx = Context {
             config: &ChecksConfig::default(),
             runner: &runner,
+            rules_dir: temp.path(),
             textlint: program.as_deref(),
             timeout: TEXTLINT_TIMEOUT,
         };

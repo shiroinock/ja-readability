@@ -113,6 +113,7 @@ impl Drop for CancelGuard {
 pub(crate) enum RunError {
     Cancelled,
     Timeout,
+    Spawn(std::io::Error),
     Io(std::io::Error),
 }
 
@@ -211,7 +212,8 @@ impl Runner {
         timeout: Duration,
         cancel: &CancelHandle,
     ) -> Result<Output, RunError> {
-        self.check_program(&command.program)?;
+        self.check_program(&command.program)
+            .map_err(RunError::Spawn)?;
         // ファイルで受け取り、パイプの空きを待たずに終了と時間切れを調べる。
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
@@ -318,7 +320,7 @@ impl<'a> ChildGuard<'a> {
         if state.group.is_some() {
             return Err(std::io::Error::other("同じ取っ手で子プロセスを実行中").into());
         }
-        let child = process.spawn()?;
+        let child = process.spawn().map_err(RunError::Spawn)?;
         state.group = Some(Pid::from_child(&child));
         Ok(Self {
             child,

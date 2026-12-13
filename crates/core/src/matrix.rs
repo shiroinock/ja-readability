@@ -96,7 +96,7 @@ pub fn run(
         skipped_finding_examples,
     };
     let mut good_clean = vec![None; report.examples.len()];
-    for (rule, (bad_index, _)) in rules.rules.iter().zip(&own_examples) {
+    for (rule, &(bad_index, good_index)) in rules.rules.iter().zip(&own_examples) {
         let check = Check::parse(rule.check.as_ref());
         let (status, reason) = match &check {
             Check::Llm => (
@@ -118,20 +118,47 @@ pub fn run(
             finding_good_false_positives: 0,
             accuracy: Tally::default(),
         };
+        // textlint を止める理由があるときも、ルール自身の例は先に両方試す。
+        let mut own_textlint = if matches!(check, Check::Textlint { .. }) {
+            [bad_index, good_index]
+                .map(|index| Some(evaluate(&check, &report.examples[index].text)))
+        } else {
+            [None, None]
+        };
+        let mut unavailable = own_textlint.iter().flatten().find_map(|outcome| {
+            if let Outcome::Unavailable(reason) = outcome {
+                Some(reason.clone())
+            } else {
+                None
+            }
+        });
         for (index, example) in report.examples.iter().enumerate() {
-            let outcome = match (&check, row.status) {
-                (Check::Llm, _)
-                | (Check::Unchecked(_), _)
-                | (Check::Textlint { .. }, CheckStatus::Unavailable) => {
+            let own = if index == bad_index {
+                own_textlint[0].take()
+            } else if index == good_index {
+                own_textlint[1].take()
+            } else {
+                None
+            };
+            let outcome = own.unwrap_or_else(|| match (&check, &unavailable) {
+                (Check::Llm | Check::Unchecked(_), _) => {
                     Outcome::Skipped(row.reason.clone().expect("未実行の理由"))
                 }
+                (Check::Textlint { .. }, Some(reason)) => Outcome::Skipped(reason.clone()),
                 _ => evaluate(&check, &example.text),
+            });
+            let outcome = match outcome {
+                Outcome::Unavailable(reason) => {
+                    unavailable.get_or_insert_with(|| reason.clone());
+                    Outcome::Skipped(reason)
+                }
+                outcome => outcome,
             };
             match &outcome {
                 Outcome::Hits(hits) => {
                     let hit = !hits.is_empty();
                     let own = example.rule_id == rule.id;
-                    if index == *bad_index {
+                    if index == bad_index {
                         row.own_bad_hit = Some(hit);
                     }
                     if example.good {
@@ -159,6 +186,7 @@ pub fn run(
                     row.reason = Some(reason.clone());
                 }
                 Outcome::Skipped(_) => {}
+                Outcome::Unavailable(_) => unreachable!("未実行の理由に変換済み"),
             }
             row.outcomes.push(outcome);
         }
@@ -310,7 +338,7 @@ mod tests {
             }
             Check::Textlint { .. } => {
                 textlint_calls += 1;
-                Outcome::Skipped("実行できない例".into())
+                Outcome::Unavailable("実行できない例".into())
             }
             _ => panic!("未対応の検査が呼び出されました"),
         });
@@ -320,7 +348,7 @@ mod tests {
         assert_eq!(report.rules[1].own_good_clean, Some(false));
         assert_eq!(report.rules[2].status, CheckStatus::Unsupported);
         assert_eq!(report.rules[3].status, CheckStatus::Unavailable);
-        assert_eq!(textlint_calls, 1);
+        assert_eq!(textlint_calls, 2);
         assert_eq!(
             report.rules[3].outcomes,
             vec![Outcome::Skipped("実行できない例".into()); report.examples.len()]
@@ -343,6 +371,40 @@ mod tests {
             &parsed.examples[error.example].text[hit.start..hit.end],
             "example"
         );
+    }
+
+    #[test]
+    fn tries_other_examples_after_an_individual_textlint_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let findings = Findings::new(&dirs(temp.path()));
+        let mut rules = sample();
+        let mut tested = rules.rules[0].clone();
+        tested.id = "R03".into();
+        tested.bad = "日付。".into();
+        tested.good = "予定。".into();
+        tested.check = Some(json!({"kind":"textlint","rule":"prh"}));
+        rules.rules.push(tested);
+        let mut calls = Vec::new();
+        let report = run(&rules, &findings, |_, text| {
+            calls.push(text.to_owned());
+            if text == "日付。" {
+                Outcome::Skipped("時間切れ".into())
+            } else {
+                Outcome::Hits(vec![])
+            }
+        });
+        assert_eq!(
+            calls,
+            [
+                "日付。",
+                "予定。",
+                &rules.rules[0].bad,
+                &rules.rules[0].good
+            ]
+        );
+        assert_eq!(report.rules[1].status, CheckStatus::Unavailable);
+        assert_eq!(report.rules[1].own_good_clean, Some(true));
+        assert_eq!(report.rules[1].outcomes[0], Outcome::Hits(vec![]));
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl ClaudeCli {
             .map_err(|error| match error {
                 RunError::Cancelled => BackendError::Cancelled,
                 RunError::Timeout => BackendError::Timeout,
-                RunError::Io(error) => BackendError::Io(error),
+                RunError::Spawn(error) | RunError::Io(error) => BackendError::Io(error),
             })?;
 
         let reply = serde_json::from_slice::<CliReply>(&output.stdout).ok();

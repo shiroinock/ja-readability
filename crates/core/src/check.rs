@@ -1,5 +1,6 @@
 //! ルールに付いた検査の読み込みと実行。
 use std::ffi::OsStr;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -46,11 +47,13 @@ pub struct Hit {
 pub enum Outcome {
     Hits(Vec<Hit>),
     Skipped(String),
+    Unavailable(String),
 }
 
 pub struct Context<'a> {
     pub config: &'a ChecksConfig,
     pub runner: &'a Runner,
+    pub rules_dir: &'a Path,
     pub textlint: Option<&'a OsStr>,
     pub timeout: Duration,
 }

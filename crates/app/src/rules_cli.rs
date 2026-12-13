@@ -128,9 +128,11 @@ fn test_examples(dirs: &Dirs, format: TestFormat, output: &mut impl Write) -> Re
         dirs.data.clone(),
         None,
     );
+    let rules_dir = dirs.rules();
     let context = checks::Context {
         config: &config.checks,
         runner: &runner,
+        rules_dir: &rules_dir,
         textlint: textlint.as_deref(),
         timeout: TEXTLINT_TIMEOUT,
     };

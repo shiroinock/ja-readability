@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::ChecksConfig;
-use crate::proc::Runner;
+use crate::proc::{CancelHandle, Runner};
 
 #[derive(Debug, PartialEq)]
 pub enum Check {
@@ -56,6 +56,7 @@ pub struct Context<'a> {
     pub rules_dir: &'a Path,
     pub textlint: Option<&'a OsStr>,
     pub timeout: Duration,
+    pub cancel: Option<&'a CancelHandle>,
 }
 
 pub const TEXTLINT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -139,6 +140,9 @@ fn parse(value: &Value) -> Result<Check, &'static str> {
 }
 
 pub fn run(check: &Check, text: &str, ctx: &Context<'_>) -> Outcome {
+    if ctx.cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Outcome::Skipped("検査を中止しました".into());
+    }
     match check {
         Check::Builtin(check) => Outcome::Hits(crate::checks::run(check, text, ctx.config)),
         Check::Textlint { rule, options } => crate::textlint::run(rule, options, text, ctx),

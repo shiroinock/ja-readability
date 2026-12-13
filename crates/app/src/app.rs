@@ -1,4 +1,5 @@
 mod annotate_view;
+mod checks_view;
 mod confirm_view;
 mod rewriting;
 
@@ -27,6 +28,7 @@ use lievre_gpui::ui::{ActiveTheme, LievreTheme, hsla, sans};
 use crate::model::{Filters, Model, Row, STATUSES, absolute_time, project_name};
 use crate::{strings, watch};
 use annotate_view::{AnnotateView, BackToList, CancelRewrite, LeaveAction, OpenConfirmation};
+use checks_view::{CheckRunner, ChecksView};
 use confirm_view::{ConfirmEvent, ConfirmView};
 use rewriting::RewriteJob;
 
@@ -109,6 +111,8 @@ pub struct FindingList {
     dirs: Option<Dirs>,
     annotation: Option<(Entity<AnnotateView>, Subscription, Subscription)>,
     confirmation: Option<(Entity<ConfirmView>, Subscription)>,
+    checks_page: Option<(Entity<ChecksView>, Subscription)>,
+    check_runner: Option<CheckRunner>,
     backend: Option<Arc<dyn Backend>>,
     rewrites: HashMap<String, RewriteJob>,
     locally_saved: HashSet<String>,
@@ -132,6 +136,7 @@ impl FindingList {
                         });
                     }
                     view.stop_all_rewrites(cx);
+                    view.close_checks(cx);
                 })
                 .ok();
             async {}
@@ -144,6 +149,7 @@ impl FindingList {
                 });
                 if may_close {
                     view.stop_all_rewrites(cx);
+                    view.close_checks(cx);
                 }
                 may_close
             })
@@ -281,6 +287,36 @@ impl FindingList {
         cx.notify();
     }
 
+    fn open_checks(&mut self, cx: &mut Context<Self>) {
+        if self.checks_page.is_some() {
+            return;
+        }
+        let runner = self.check_runner.clone().unwrap_or_else(|| {
+            let dirs = self.dirs.clone();
+            Arc::new(move |cancel| match &dirs {
+                Some(dirs) => crate::checks::load(dirs, cancel),
+                None => Ok(None),
+            })
+        });
+        let page = cx.new(|cx| ChecksView::new(runner, cx));
+        self.show_checks(page, cx);
+    }
+
+    fn show_checks(&mut self, page: Entity<ChecksView>, cx: &mut Context<Self>) {
+        let back = cx.subscribe(&page, |view, _, _: &checks_view::BackToList, cx| {
+            view.close_checks(cx);
+        });
+        self.checks_page = Some((page, back));
+        cx.notify();
+    }
+
+    fn close_checks(&mut self, cx: &mut Context<Self>) {
+        if let Some((page, _)) = self.checks_page.take() {
+            page.update(cx, ChecksView::stop);
+            cx.notify();
+        }
+    }
+
     fn watch(
         dirs: Dirs,
         updates: async_channel::Receiver<watch::Update>,
@@ -374,6 +410,14 @@ impl FindingList {
         let id = finding.id.clone();
         let mut view = Self::example_detail(finding, false, window, cx);
         view.open_confirmation(&id, window, cx);
+        view
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn example_checks(window: &Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::example(window, cx);
+        let page = cx.new(|cx| ChecksView::example(crate::examples::checks(), cx));
+        view.show_checks(page, cx);
         view
     }
 
@@ -551,6 +595,9 @@ fn finding_row(row: Row<'_>, cx: &Context<FindingList>) -> impl IntoElement {
 
 impl Render for FindingList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((checks, _)) = &self.checks_page {
+            return checks.clone().into_any_element();
+        }
         if let Some((confirmation, _)) = &self.confirmation {
             return confirmation.clone().into_any_element();
         }
@@ -626,14 +673,19 @@ impl Render for FindingList {
                                             .level(1)
                                             .size(HeadingSize::Title),
                                     )
-                                    .when(self.filters.active(), |header| {
-                                        header.child(Button::new("reset", strings::RESET).on_click(
-                                            cx.listener(|view, _, _, cx| {
-                                                view.filters = Filters::default();
-                                                cx.notify();
-                                            }),
-                                        ))
-                                    }),
+                                    .child(div().flex().items_center().gap_2()
+                                        .when(self.filters.active(), |actions| {
+                                            actions.child(Button::new("reset", strings::RESET).on_click(
+                                                cx.listener(|view, _, _, cx| {
+                                                    view.filters = Filters::default();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(div().id("open-checks").debug_selector(|| "open-checks".into())
+                                            .child(Button::new("checks", strings::OPEN_CHECKS)
+                                                .variant(lievre_gpui::ui::button::Variant::Secondary)
+                                                .on_click(cx.listener(|view, _, _, cx| view.open_checks(cx)))))),
                             )
                             .child(
                                 div()

@@ -4,13 +4,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
 use clap::{Subcommand, ValueEnum};
-use ja_readability_core::check::{self as checks, TEXTLINT_TIMEOUT};
-use ja_readability_core::config::Config;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::export::{self, Applied, ImportAction, MarkdownAction};
-use ja_readability_core::finding::Findings;
-use ja_readability_core::matrix::{self, CheckStatus, MatrixReport};
-use ja_readability_core::proc::Runner;
+use ja_readability_core::matrix::{CheckStatus, MatrixReport};
 use ja_readability_core::rules::Rules;
 
 #[derive(Subcommand)]
@@ -118,27 +114,7 @@ fn check(dirs: &Dirs, output: &mut impl Write) -> Result<()> {
 
 fn test_examples(dirs: &Dirs, format: TestFormat, output: &mut impl Write) -> Result<()> {
     let rules = load(dirs)?;
-    rules.validate()?;
-    let config = Config::load(dirs)?;
-    let path = std::env::var_os("PATH");
-    let textlint = std::env::var_os("JR_TEXTLINT");
-    let runner = Runner::with(
-        path.as_deref(),
-        std::slice::from_ref(&dirs.cache),
-        dirs.data.clone(),
-        None,
-    );
-    let rules_dir = dirs.rules();
-    let context = checks::Context {
-        config: &config.checks,
-        runner: &runner,
-        rules_dir: &rules_dir,
-        textlint: textlint.as_deref(),
-        timeout: TEXTLINT_TIMEOUT,
-    };
-    let report = matrix::run(&rules, &Findings::new(dirs), |check, text| {
-        checks::run(check, text, &context)
-    });
+    let report = crate::checks::evaluate(dirs, &rules, None)?;
     match format {
         TestFormat::Text => write_report(output, &report)?,
         TestFormat::Json => {

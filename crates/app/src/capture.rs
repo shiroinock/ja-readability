@@ -36,6 +36,7 @@ pub enum Page {
     Rewriting,
     Failed,
     Confirm,
+    Checks,
 }
 
 pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()> {
@@ -51,6 +52,7 @@ pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()>
         Page::Rewriting => "rewriting",
         Page::Failed => "failed",
         Page::Confirm => "confirm",
+        Page::Checks => "checks",
     };
     let path = dir.join(format!("{name}-{}.png", mode.name()));
     gpui_platform::application().run(move |cx: &mut App| {
@@ -71,6 +73,7 @@ pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()>
                 Page::Rewriting => FindingList::example_rewrite(false, window, cx),
                 Page::Failed => FindingList::example_rewrite(true, window, cx),
                 Page::Confirm => FindingList::example_confirm(window, cx),
+                Page::Checks => FindingList::example_checks(window, cx),
             })
         });
         let handle = match handle.context(strings::OPEN_WINDOW) {

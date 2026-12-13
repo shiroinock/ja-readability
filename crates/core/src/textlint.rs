@@ -67,21 +67,22 @@ pub(crate) fn run(
             ])
             .args(["--stdin", "--stdin-filename", "x.md"])
             .stdin(text.as_bytes().to_vec());
-        let output =
-            match ctx
-                .runner
-                .run_output_timeout(&command, ctx.timeout, &CancelHandle::default())
-            {
-                Ok(output) => output,
-                Err(RunError::Timeout) => bail!("textlint の実行が時間切れになりました"),
-                Err(RunError::Cancelled) => bail!("textlint の実行が中止されました"),
-                Err(RunError::Spawn(error)) => {
-                    return Ok(Outcome::Unavailable(format!(
-                        "textlint を起動できません: {error}"
-                    )));
-                }
-                Err(RunError::Io(error)) => return Err(error.into()),
-            };
+        let fallback = CancelHandle::default();
+        let output = match ctx.runner.run_output_timeout(
+            &command,
+            ctx.timeout,
+            ctx.cancel.unwrap_or(&fallback),
+        ) {
+            Ok(output) => output,
+            Err(RunError::Timeout) => bail!("textlint の実行が時間切れになりました"),
+            Err(RunError::Cancelled) => bail!("textlint の実行が中止されました"),
+            Err(RunError::Spawn(error)) => {
+                return Ok(Outcome::Unavailable(format!(
+                    "textlint を起動できません: {error}"
+                )));
+            }
+            Err(RunError::Io(error)) => return Err(error.into()),
+        };
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail = stderr.lines().rev().take(3).collect::<Vec<_>>();
         let diagnostics = redact(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
@@ -309,6 +310,7 @@ mod tests {
             config: &ChecksConfig::default(),
             runner: &runner,
             rules_dir: temp.path(),
+            cancel: None,
             textlint: Some(bin.as_os_str()),
             timeout,
         };
@@ -371,6 +373,7 @@ mod tests {
             config: &ChecksConfig::default(),
             runner: &runner,
             rules_dir: temp.path(),
+            cancel: None,
             textlint: None,
             timeout: TEXTLINT_TIMEOUT,
         };
@@ -491,6 +494,7 @@ mod tests {
             config: &ChecksConfig::default(),
             runner: &runner,
             rules_dir: temp.path(),
+            cancel: None,
             textlint: program.as_deref(),
             timeout: TEXTLINT_TIMEOUT,
         };

@@ -69,8 +69,34 @@ jr inbox                                           # 受け箱に置かれた物
 ```sh
 jr rules init --from example-rules.json
 jr rules check
+jr rules test
 jr rules export
 ```
+
+`jr rules test` は、ルールと確定した指摘から取り出した良い例・悪い例を検査します。
+良い例は全ルールに、悪い例は例を持つルールに照らし、不合格があれば終了コード 1 を返します。
+`--format json` は例、判定、指摘箇所のバイト範囲を出します。
+`check` に指定できる検査の例を示します。
+
+| 種類 | `check` の例 |
+|---|---|
+| 作り込み | `{"kind":"builtin","name":"arrow-only-bullet"}` |
+| 作り込み | `{"kind":"builtin","name":"sentence-length","options":{"max":80}}` |
+| 作り込み | `{"kind":"builtin","name":"comma-count","options":{"max":3}}` |
+| 作り込み | `{"kind":"builtin","name":"english-outside-code","options":{"allow":["parseDate"],"allow_acronyms":true}}` |
+| textlint | `{"kind":"textlint","rule":"ja-technical-writing/sentence-length","options":{"max":80}}` |
+| LLM | `{"kind":"llm"}`（未対応） |
+
+英単語の検査では、`config.toml` の共通の許可リストも使います。
+
+```toml
+[checks]
+allow = ["PR", "CI", "API"]
+```
+
+Nix でインストールした `jr` は、同梱の textlint、技術文書向けのルール、`prh` を使います。
+`JR_TEXTLINT` で実行ファイルを指定でき、Nix 以外で未指定の場合は `PATH` を探します。
+実行できない検査や未対応の検査は表に表示します。
 
 正本を置き換える場合は `init --force` を指定します。置き換える前の正本はバックアップに残ります。
 `export` は差分を表示し、承認後に `ja-readability.md` を書き出します。

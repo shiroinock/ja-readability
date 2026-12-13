@@ -3,9 +3,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
+use ja_readability_core::check::{self as checks, TEXTLINT_TIMEOUT};
+use ja_readability_core::config::Config;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::export::{self, Applied, ImportAction, MarkdownAction};
+use ja_readability_core::finding::Findings;
+use ja_readability_core::matrix::{self, CheckStatus, MatrixReport};
+use ja_readability_core::proc::Runner;
 use ja_readability_core::rules::Rules;
 
 #[derive(Subcommand)]
@@ -20,6 +25,11 @@ pub enum Command {
     },
     /// ルールの正本と上限を検査する。
     Check,
+    /// ルールと確定した指摘から作った例を検査する。
+    Test {
+        #[arg(long, value_enum, default_value = "text")]
+        format: TestFormat,
+    },
     /// 差分を確認し、Claude Code の設定フォルダーにルールを書き出す。
     Export {
         #[arg(long, value_name = "DIR")]
@@ -30,6 +40,12 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum TestFormat {
+    Text,
+    Json,
+}
+
 pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
     let input = io::stdin();
     let error = io::stderr();
@@ -38,6 +54,7 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
     match command {
         Command::Init { from, force } => init(dirs, &from, force, Local::now(), &mut output),
         Command::Check => check(dirs, &mut output),
+        Command::Test { format } => test_examples(dirs, format, &mut output),
         Command::Export { claude_dir, yes } => {
             let default_dir = crate::claude_config_dir();
             let (dir, default_dir) = match claude_dir {
@@ -96,6 +113,114 @@ fn check(dirs: &Dirs, output: &mut impl Write) -> Result<()> {
         "ルール {} / {} 件、Markdown {} / {} 文字",
         usage.rules, rules.budget.max_rules, usage.chars, rules.budget.max_chars
     )?;
+    Ok(())
+}
+
+fn test_examples(dirs: &Dirs, format: TestFormat, output: &mut impl Write) -> Result<()> {
+    let rules = load(dirs)?;
+    rules.validate()?;
+    let config = Config::load(dirs)?;
+    let path = std::env::var_os("PATH");
+    let textlint = std::env::var_os("JR_TEXTLINT");
+    let runner = Runner::with(
+        path.as_deref(),
+        std::slice::from_ref(&dirs.cache),
+        dirs.data.clone(),
+        None,
+    );
+    let context = checks::Context {
+        config: &config.checks,
+        runner: &runner,
+        textlint: textlint.as_deref(),
+        timeout: TEXTLINT_TIMEOUT,
+    };
+    let report = matrix::run(&rules, &Findings::new(dirs), |check, text| {
+        checks::run(check, text, &context)
+    });
+    match format {
+        TestFormat::Text => write_report(output, &report)?,
+        TestFormat::Json => {
+            serde_json::to_writer_pretty(&mut *output, &report)?;
+            writeln!(output)?;
+        }
+    }
+    output.flush()?;
+    ensure!(
+        report.failures.is_empty(),
+        "例の試験で {} 件の不一致がありました",
+        report.failures.len()
+    );
+    Ok(())
+}
+
+fn write_report(output: &mut impl Write, report: &MatrixReport) -> Result<()> {
+    let verdict = |value| match value {
+        Some(true) => "合格",
+        Some(false) => "不合格",
+        None => "判定なし",
+    };
+    for row in &report.rules {
+        let status = match row.status {
+            CheckStatus::Checked => "検査済み",
+            CheckStatus::Unchecked | CheckStatus::Unavailable => "検査できず",
+            CheckStatus::Unsupported => "未対応",
+        };
+        write!(
+            output,
+            "{} {}（{}） 悪い例 {} / 良い例 {} / 指摘の悪い例 {}/{} / 指摘の良い例の誤検出 {} / 精度 {}/{}",
+            row.rule_id,
+            status,
+            row.check.as_deref().unwrap_or("検査なし"),
+            verdict(row.own_bad_hit),
+            verdict(row.own_good_clean),
+            row.finding_bad.hits,
+            row.finding_bad.total,
+            row.finding_good_false_positives,
+            row.accuracy.hits,
+            row.accuracy.total
+        )?;
+        if let Some(reason) = &row.reason {
+            write!(
+                output,
+                "（{}）",
+                reason.lines().collect::<Vec<_>>().join(" / ")
+            )?;
+        }
+        writeln!(output)?;
+    }
+    for failure in &report.failures {
+        let example = &report.examples[failure.example];
+        let kind = if example.good {
+            "良い例"
+        } else {
+            "悪い例"
+        };
+        write!(output, "{} の {kind}", example.rule_id)?;
+        if let Some(source) = &example.finding {
+            write!(
+                output,
+                "（指摘 {} のコメント {}）",
+                source.finding_id, source.comment_id
+            )?;
+        }
+        writeln!(
+            output,
+            "「{}」/ {}（{}）",
+            example.text.escape_debug(),
+            failure.rule_id,
+            failure.check
+        )?;
+        if failure.hits.is_empty() {
+            writeln!(output, "  悪い例を検出できませんでした")?;
+        }
+        for hit in &failure.hits {
+            writeln!(
+                output,
+                "  {}..{} バイト {}",
+                hit.start, hit.end, hit.message
+            )?;
+        }
+    }
     Ok(())
 }
 

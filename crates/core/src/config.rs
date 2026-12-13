@@ -16,6 +16,13 @@ pub struct Config {
     pub transcript: TranscriptConfig,
     pub rewrite: RewriteConfig,
     pub tags: TagsConfig,
+    pub checks: ChecksConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ChecksConfig {
+    pub allow: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -85,6 +92,13 @@ mod tests {
         let c = Config::parse("[tags]\nextra = ['用語', '例']\n").unwrap();
         assert_eq!(c.tags.extra, ["用語", "例"]);
         assert!(Config::parse("[tags]").unwrap().tags.extra.is_empty());
+    }
+
+    #[test]
+    fn reads_the_check_allow_list() {
+        let config = Config::parse("[checks]\nallow = ['API', 'parseDate']").unwrap();
+        assert_eq!(config.checks.allow, ["API", "parseDate"]);
+        assert!(Config::parse("[checks]").unwrap().checks.allow.is_empty());
     }
 
     #[test]

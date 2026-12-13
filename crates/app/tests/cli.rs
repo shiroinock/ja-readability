@@ -85,6 +85,57 @@ fn stdout(o: &Output) -> String {
     String::from_utf8(o.stdout.clone()).unwrap()
 }
 
+#[test]
+fn rules_test_outputs_json_and_exits_only_for_failed_examples() {
+    let env = Env::new();
+    let path = env.path("example-rules.json");
+    let mut rule = json!({
+        "id":"R01","title":"日付の形式","instead":"日付の形式を書く。",
+        "reason":"読み手が入力例を作れる。","bad":"parseDate を呼ぶ。","good":"日付を入力する。",
+        "check":{"kind":"builtin","name":"english-outside-code"}
+    });
+    for (good, expected) in [("日付を入力する。", 0), ("example".into(), 1)] {
+        rule["good"] = json!(good);
+        let mut llm = rule.clone();
+        llm["id"] = json!("R02");
+        llm["check"] = json!({"kind":"llm"});
+        llm["good"] = json!("例を示す。");
+        let mut unavailable = llm.clone();
+        unavailable["id"] = json!("R03");
+        unavailable["check"] = json!({"kind":"textlint","rule":"prh"});
+        fs::write(&path, json!({"version":1,"budget":{"maxRules":10,"maxChars":2000},"rules":[rule,llm,unavailable]}).to_string()).unwrap();
+        assert!(
+            env.jr()
+                .args(["rules", "init", "--force", "--from"])
+                .arg(&path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let output = env
+            .jr()
+            .args(["rules", "test", "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["rules"][1]["status"], "unsupported");
+        assert_eq!(result["rules"][2]["status"], "unavailable");
+        assert_eq!(
+            result["failures"].as_array().unwrap().len(),
+            expected as usize
+        );
+        if expected == 1 {
+            assert_eq!(result["failures"][0]["hits"][0]["end"], 7);
+            let text = env.jr().args(["rules", "test"]).output().unwrap();
+            assert!(stdout(&text).contains("未対応"));
+            assert!(stdout(&text).contains("検査できず"));
+            assert!(stdout(&text).contains("0..7 バイト"));
+        }
+    }
+}
+
 fn only_finding(env: &Env) -> Value {
     let dir = env.path("data/ja-readability/findings/2026");
     let year = fs::read_dir(env.path("data/ja-readability/findings"))

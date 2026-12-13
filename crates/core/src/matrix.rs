@@ -1,0 +1,390 @@
+//! ルールと例の組を検査し、後から画面でも読める表にする。
+use std::collections::HashSet;
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+use crate::check::{Check, Hit, Outcome};
+use crate::finding::{Comment, Findings, Status, resolve_quote};
+use crate::rules::Rules;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatrixReport {
+    pub examples: Vec<Example>,
+    pub rules: Vec<RuleReport>,
+    pub failures: Vec<Failure>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Example {
+    pub rule_id: String,
+    pub good: bool,
+    pub text: String,
+    pub finding: Option<ExampleSource>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExampleSource {
+    pub finding_id: String,
+    pub comment_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Tally {
+    pub hits: usize,
+    pub total: usize,
+}
+
+impl Tally {
+    fn record(&mut self, hit: bool) {
+        self.hits += usize::from(hit);
+        self.total += 1;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckStatus {
+    Checked,
+    Unchecked,
+    Unsupported,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleReport {
+    pub rule_id: String,
+    pub check: Option<String>,
+    pub status: CheckStatus,
+    pub reason: Option<String>,
+    /// examples と同じ並び。
+    pub outcomes: Vec<Outcome>,
+    pub own_bad_hit: Option<bool>,
+    pub own_good_clean: Option<bool>,
+    pub finding_bad: Tally,
+    pub finding_good_false_positives: usize,
+    pub accuracy: Tally,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failure {
+    /// examples の添字。
+    pub example: usize,
+    pub rule_id: String,
+    pub check: String,
+    /// 悪い例を見逃した場合は空。
+    pub hits: Vec<Hit>,
+}
+
+pub fn run(
+    rules: &Rules,
+    findings: &Findings,
+    mut evaluate: impl FnMut(&Check, &str) -> Outcome,
+) -> MatrixReport {
+    let (examples, own_examples) = collect_examples(rules, findings);
+    let mut report = MatrixReport {
+        examples,
+        rules: Vec::new(),
+        failures: Vec::new(),
+    };
+    let mut good_clean = vec![None; report.examples.len()];
+    for (rule, (bad_index, _)) in rules.rules.iter().zip(&own_examples) {
+        let check = Check::parse(rule.check.as_ref());
+        let (status, reason) = match &check {
+            Check::Llm => (
+                CheckStatus::Unsupported,
+                Some("LLM の判定は未対応です".into()),
+            ),
+            Check::Unchecked(reason) => (CheckStatus::Unchecked, Some(reason.clone())),
+            _ => (CheckStatus::Checked, None),
+        };
+        let mut row = RuleReport {
+            rule_id: rule.id.clone(),
+            check: check.name().map(str::to_owned),
+            status,
+            reason,
+            outcomes: Vec::with_capacity(report.examples.len()),
+            own_bad_hit: None,
+            own_good_clean: None,
+            finding_bad: Tally::default(),
+            finding_good_false_positives: 0,
+            accuracy: Tally::default(),
+        };
+        for (index, example) in report.examples.iter().enumerate() {
+            let outcome = match (&check, row.status) {
+                (Check::Llm, _) | (Check::Unchecked(_), _) => {
+                    Outcome::Skipped(row.reason.clone().expect("未実行の理由"))
+                }
+                _ => evaluate(&check, &example.text),
+            };
+            match &outcome {
+                Outcome::Hits(hits) => {
+                    let hit = !hits.is_empty();
+                    let own = example.rule_id == rule.id;
+                    if index == *bad_index {
+                        row.own_bad_hit = Some(hit);
+                    }
+                    if example.good {
+                        good_clean[index] = Some(good_clean[index].unwrap_or(true) && !hit);
+                        if example.finding.is_some() && hit {
+                            row.finding_good_false_positives += 1;
+                        }
+                    } else if own {
+                        row.accuracy.record(hit);
+                        if example.finding.is_some() {
+                            row.finding_bad.record(hit);
+                        }
+                    }
+                    if (example.good && hit) || (!example.good && own && !hit) {
+                        report.failures.push(Failure {
+                            example: index,
+                            rule_id: rule.id.clone(),
+                            check: check.name().expect("実行した検査名").into(),
+                            hits: hits.clone(),
+                        });
+                    }
+                }
+                Outcome::Skipped(reason) if row.status == CheckStatus::Checked => {
+                    row.status = CheckStatus::Unavailable;
+                    row.reason = Some(reason.clone());
+                }
+                Outcome::Skipped(_) => {}
+            }
+            row.outcomes.push(outcome);
+        }
+        report.rules.push(row);
+    }
+    for (row, (_, good_index)) in report.rules.iter_mut().zip(own_examples) {
+        row.own_good_clean = good_clean[good_index];
+    }
+    report
+}
+
+fn collect_examples(rules: &Rules, findings: &Findings) -> (Vec<Example>, Vec<(usize, usize)>) {
+    let mut examples = Vec::new();
+    let mut own = Vec::new();
+    for rule in &rules.rules {
+        let bad_index = examples.len();
+        add_pair(&mut examples, &rule.id, &rule.bad, &rule.good, None);
+        own.push((bad_index, bad_index + 1));
+        let mut seen = HashSet::new();
+        for id in rule.from.iter().filter(|id| seen.insert(id.as_str())) {
+            let Ok(finding) = findings.load(id) else {
+                continue;
+            };
+            if finding.id != *id || finding.status != Status::Confirmed {
+                continue;
+            }
+            let (Some(first), Some(last)) = (finding.rounds.first(), finding.rounds.last()) else {
+                continue;
+            };
+            for comment in &first.comments {
+                let Some(range) = rewritten_range(comment, &first.text, &last.text) else {
+                    continue;
+                };
+                add_pair(
+                    &mut examples,
+                    &rule.id,
+                    &comment.quote.exact,
+                    &last.text[range],
+                    Some(ExampleSource {
+                        finding_id: id.clone(),
+                        comment_id: comment.id.clone(),
+                    }),
+                );
+            }
+        }
+    }
+    (examples, own)
+}
+
+fn add_pair(
+    examples: &mut Vec<Example>,
+    rule_id: &str,
+    bad: &str,
+    good: &str,
+    finding: Option<ExampleSource>,
+) {
+    for (good, text) in [(false, bad), (true, good)] {
+        examples.push(Example {
+            rule_id: rule_id.into(),
+            good,
+            text: text.into(),
+            finding: finding.clone(),
+        });
+    }
+}
+
+fn rewritten_range(comment: &Comment, first: &str, last: &str) -> Option<Range<usize>> {
+    let quote = &comment.quote;
+    if quote.exact.is_empty()
+        || first.get(comment.range.start..comment.range.end) != Some(&quote.exact)
+    {
+        return None;
+    }
+    if let Some(range) = resolve_quote(last, &comment.range, quote)
+        && last[..range.start].ends_with(&quote.prefix)
+        && last[range.end..].starts_with(&quote.suffix)
+    {
+        return Some(range);
+    }
+    // 引用が書き換わったら、前後の文脈に挟まれた一意の範囲を使う。
+    let before = if quote.prefix.is_empty() {
+        (comment.range.start == 0).then_some(0)
+    } else {
+        unique_match(last, &quote.prefix).map(|start| start + quote.prefix.len())
+    }?;
+    let after = if quote.suffix.is_empty() {
+        (comment.range.end == first.len()).then_some(last.len())
+    } else {
+        unique_match(last, &quote.suffix)
+    }?;
+    (before <= after).then_some(before..after)
+}
+
+fn unique_match(text: &str, anchor: &str) -> Option<usize> {
+    let start = text.find(anchor)?;
+    let next = start + anchor.chars().next()?.len_utf8();
+    (!text[next..].contains(anchor)).then_some(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::Builtin;
+    use crate::config::ChecksConfig;
+    use crate::finding::{Extra, Finding, Project, Quote, Range as FindingRange, Round, Source};
+    use crate::rules::tests::{dirs, sample};
+    use serde_json::json;
+
+    #[test]
+    fn tests_all_good_examples_only_requires_the_own_bad_example_and_keeps_skips() {
+        let temp = tempfile::tempdir().unwrap();
+        let findings = Findings::new(&dirs(temp.path()));
+        let mut rules = sample();
+        rules.rules[0].check = Some(json!({"kind":"builtin","name":"english-outside-code"}));
+        rules.rules[0].bad = "parseDate を使う。".into();
+        rules.rules[0].good = "「入力、形式」を書く。".into();
+        rules.rules[0].id = "R01".into();
+        let mut comma = rules.rules[0].clone();
+        comma.id = "R02".into();
+        comma.bad = "読点のない文。".into();
+        rules.rules.push(comma);
+        rules.rules[1].check =
+            Some(json!({"kind":"builtin","name":"comma-count","options":{"max":0}}));
+        rules.rules[1].good = "example".into();
+        let mut llm = rules.rules[0].clone();
+        llm.id = "R03".into();
+        llm.good = "日本語。".into();
+        llm.check = Some(json!({"kind":"llm"}));
+        let mut unavailable = llm.clone();
+        unavailable.id = "R04".into();
+        unavailable.check = Some(json!({"kind":"textlint","rule":"prh"}));
+        rules.rules.extend([llm, unavailable]);
+        let report = run(&rules, &findings, |check, text| match check {
+            Check::Builtin(check) => {
+                Outcome::Hits(crate::checks::run(check, text, &ChecksConfig::default()))
+            }
+            Check::Textlint { .. } => Outcome::Skipped("実行できない例".into()),
+            _ => panic!("未対応の検査が呼び出されました"),
+        });
+        assert_eq!(report.rules[0].own_bad_hit, Some(true));
+        assert_eq!(report.rules[0].own_good_clean, Some(false));
+        assert_eq!(report.rules[1].own_bad_hit, Some(false));
+        assert_eq!(report.rules[1].own_good_clean, Some(false));
+        assert_eq!(report.rules[2].status, CheckStatus::Unsupported);
+        assert_eq!(report.rules[3].status, CheckStatus::Unavailable);
+        assert!(
+            report
+                .failures
+                .iter()
+                .all(|failure| matches!(failure.rule_id.as_str(), "R01" | "R02"))
+        );
+        let json = serde_json::to_string(&report).unwrap();
+        let parsed: MatrixReport = serde_json::from_str(&json).unwrap();
+        let error = parsed
+            .failures
+            .iter()
+            .find(|failure| failure.check == "english-outside-code")
+            .unwrap();
+        let hit = &error.hits[0];
+        assert_eq!(
+            &parsed.examples[error.example].text[hit.start..hit.end],
+            "example"
+        );
+    }
+
+    #[test]
+    fn uses_only_confirmed_findings_and_resolves_replaced_quotes_using_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let findings = Findings::new(&dirs(temp.path()));
+        let mut rules = sample();
+        rules.rules.truncate(1);
+        rules.rules[0].check = Some(json!({"kind":"builtin","name":"arrow-only-bullet"}));
+        rules.rules[0].bad = "- 日付 → 値".into();
+        rules.rules[0].good = "日付を入力します。".into();
+        let id = "2026-01-01-0042".to_owned();
+        let mut finding = Finding::new_draft(
+            id.clone(),
+            Source::Chat,
+            Project {
+                name: "example-app".into(),
+                cwd: None,
+                branch: None,
+                extra: Extra::new(),
+            },
+            None,
+            "例の冒頭\n- 日付 → 値\n例の末尾".into(),
+        );
+        let first = &mut finding.rounds[0];
+        let exact = "- 日付 → 値";
+        let start = first.text.find(exact).unwrap();
+        first.comments.push(Comment {
+            id: "c1".into(),
+            range: FindingRange {
+                start,
+                end: start + exact.len(),
+            },
+            quote: Quote {
+                exact: exact.into(),
+                prefix: "例の冒頭\n".into(),
+                suffix: "\n例の末尾".into(),
+            },
+            body: "例の説明を文にします。".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            extra: Extra::new(),
+        });
+        finding.rounds.push(Round {
+            n: 2,
+            text: "新しい行\n例の冒頭\n日付を入力します。\n例の末尾".into(),
+            comments: vec![],
+            generated: None,
+            extra: Extra::new(),
+        });
+        rules.rules[0].from = vec![id.clone(), id];
+        findings.save(&finding).unwrap();
+        assert_eq!(collect_examples(&rules, &findings).0.len(), 2);
+        finding.status = Status::Confirmed;
+        findings.save(&finding).unwrap();
+        let report = run(&rules, &findings, |_, text| {
+            Outcome::Hits(crate::checks::run(
+                &Builtin::ArrowOnlyBullet,
+                text,
+                &ChecksConfig::default(),
+            ))
+        });
+        assert_eq!(report.examples.len(), 4);
+        assert_eq!(report.examples[3].text, "日付を入力します。");
+        assert_eq!(report.rules[0].finding_bad.hits, 1);
+        assert_eq!(report.rules[0].finding_bad.total, 1);
+        assert!(report.failures.is_empty());
+        finding.rounds[1].text = "移動先を特定できません。".into();
+        findings.save(&finding).unwrap();
+        assert_eq!(collect_examples(&rules, &findings).0.len(), 2);
+    }
+}

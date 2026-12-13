@@ -81,6 +81,43 @@ pub struct Quote {
     pub suffix: String,
 }
 
+/// 引用と前後の文脈を使い、本文で対応するバイト範囲を探す。
+pub fn resolve_quote(text: &str, range: &Range, quote: &Quote) -> Option<std::ops::Range<usize>> {
+    if quote.exact.is_empty() {
+        return None;
+    }
+    let context_score = |start: usize, end: usize| {
+        u8::from(!quote.prefix.is_empty() && text[..start].ends_with(&quote.prefix))
+            + u8::from(!quote.suffix.is_empty() && text[end..].starts_with(&quote.suffix))
+    };
+    let original = range.start..range.end;
+    if text.get(original.clone()) == Some(&quote.exact)
+        && context_score(range.start, range.end)
+            == u8::from(!quote.prefix.is_empty()) + u8::from(!quote.suffix.is_empty())
+    {
+        return Some(original);
+    }
+    let mut best = None;
+    let mut score = None;
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find(&quote.exact) {
+        let start = offset + relative;
+        let end = start + quote.exact.len();
+        let candidate_score = context_score(start, end);
+        match score {
+            Some(previous) if previous > candidate_score => {}
+            Some(previous) if previous == candidate_score => best = None,
+            _ => {
+                score = Some(candidate_score);
+                best = Some(start..end);
+            }
+        }
+        // 一致が重なる場合も調べるため、一致の先頭から 1 字だけ進む。
+        offset = start + quote.exact.chars().next()?.len_utf8();
+    }
+    best
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {

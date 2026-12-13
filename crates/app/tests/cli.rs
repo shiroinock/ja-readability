@@ -85,6 +85,118 @@ fn stdout(o: &Output) -> String {
     String::from_utf8(o.stdout.clone()).unwrap()
 }
 
+#[test]
+fn rules_test_outputs_json_and_exits_only_for_failed_examples() {
+    let env = Env::new();
+    let path = env.path("example-rules.json");
+    let mut rule = json!({
+        "id":"R01","title":"日付の形式","instead":"日付の形式を書く。",
+        "reason":"読み手が入力例を作れる。","bad":"parseDate を呼ぶ。","good":"日付を入力する。",
+        "check":{"kind":"builtin","name":"english-outside-code"}
+    });
+    for (good, expected) in [("日付を入力する。", 0), ("example".into(), 1)] {
+        rule["good"] = json!(good);
+        let mut llm = rule.clone();
+        llm["id"] = json!("R02");
+        llm["check"] = json!({"kind":"llm"});
+        llm["good"] = json!("例を示す。");
+        let mut unavailable = llm.clone();
+        unavailable["id"] = json!("R03");
+        unavailable["check"] = json!({"kind":"textlint","rule":"prh"});
+        fs::write(&path, json!({"version":1,"budget":{"maxRules":10,"maxChars":2000},"rules":[rule,llm,unavailable]}).to_string()).unwrap();
+        assert!(
+            env.jr()
+                .args(["rules", "init", "--force", "--from"])
+                .arg(&path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let output = env
+            .jr()
+            .args(["rules", "test", "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["skippedFindingExamples"], 0);
+        assert_eq!(result["rules"][1]["status"], "unsupported");
+        assert_eq!(result["rules"][2]["status"], "unavailable");
+        assert_eq!(
+            result["failures"].as_array().unwrap().len(),
+            expected as usize
+        );
+        if expected == 1 {
+            assert_eq!(result["failures"][0]["hits"][0]["end"], 7);
+            let text = env.jr().args(["rules", "test"]).output().unwrap();
+            assert!(stdout(&text).contains("未対応"));
+            assert!(stdout(&text).contains("検査できず"));
+            assert!(stdout(&text).contains("試験から外した指摘の例 0 件"));
+            assert!(stdout(&text).contains("0..7 バイト"));
+        }
+    }
+}
+
+#[test]
+fn rules_test_resolves_the_dictionary_the_same_way_from_different_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let source = env.path("example-rules.json");
+    fs::write(&source, json!({
+        "version":1, "budget":{"maxRules":10,"maxChars":2000}, "rules":[{
+            "id":"R01","title":"日付の表記","instead":"表記をそろえる。","reason":"日付を読みやすくする。",
+            "bad":"日附を入力する。","good":"日付を入力する。",
+            "check":{"kind":"textlint","rule":"prh","options":{"rulePaths":["example.yml"]}}
+        }]
+    }).to_string()).unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(source)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let dictionary = env.path("data/ja-readability/rules/example.yml");
+    fs::write(&dictionary, "例の辞書\n").unwrap();
+    let bin = env.path("example-textlint");
+    fs::write(&bin, r#"#!/bin/sh
+IFS= read -r config < "$4" || test -n "$config" || exit 2
+case "$config" in *'"rulePaths":["'"$EXAMPLE_DICTIONARY"'"]'*) ;; *) exit 2 ;; esac
+test -f "$EXAMPLE_DICTIONARY" || exit 2
+IFS= read -r line || test -n "$line" || exit 2
+case "$line" in
+    '日附を入力する。')
+        printf '%s\n' '[{"messages":[{"ruleId":"prh","line":1,"column":1,"message":"日付と書きます"}]}]'
+        exit 1
+        ;;
+    *) printf '%s\n' '[{"messages":[]}]' ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let outputs = ["example-first", "example-second"].map(|name| {
+        let cwd = env.path(name);
+        fs::create_dir(&cwd).unwrap();
+        let output = env
+            .jr()
+            .current_dir(cwd)
+            .env("JR_TEXTLINT", &bin)
+            .env("EXAMPLE_DICTIONARY", &dictionary)
+            .args(["rules", "test", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["rules"][0]["ownBadHit"], true);
+        assert_eq!(report["rules"][0]["ownGoodClean"], true);
+        report
+    });
+    assert_eq!(outputs[0], outputs[1]);
+}
+
 fn only_finding(env: &Env) -> Value {
     let dir = env.path("data/ja-readability/findings/2026");
     let year = fs::read_dir(env.path("data/ja-readability/findings"))

@@ -13,11 +13,13 @@ pub mod backend;
 pub mod claude_cli;
 pub mod config;
 pub mod dirs;
+pub mod export;
 pub mod finding;
 pub mod inbox;
 pub mod proc;
 pub mod project;
 pub mod rewrite;
+pub mod rules;
 pub mod send;
 pub mod transcript;
 

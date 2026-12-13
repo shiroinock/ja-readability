@@ -58,6 +58,32 @@ jr send --transcript <.jsonl> [--cwd <dir>]       # transcript のパスを直�
 jr inbox                                           # 受け箱に置かれた物を出す
 ```
 
+## ルール
+
+ルールの正本は `rules.json` です。`version` に版番号、`budget` に
+`maxRules` と `maxChars`、`rules` にルールを並べます。各ルールに
+`id`、`title`、代わりにどう書くかを示す `instead`、一文の `reason`、
+悪い例の `bad`、良い例の `good` を書きます。たとえば `parseDate` の
+入力形式を説明するルールなら、良い例に「`parseDate` は YYYY-MM-DD 形式を受け取ります」と書けます。
+
+```sh
+jr rules init --from example-rules.json
+jr rules check
+jr rules export
+```
+
+正本を置き換える場合は `init --force` を指定します。置き換える前の正本はバックアップに残ります。
+`export` は差分を表示し、承認後に `ja-readability.md` を書き出します。
+`CLAUDE.md` には読み込み行が無いときだけ末尾に 1 行を追加します。
+書き換える既存ファイルはバックアップに残します。シンボリックリンクがあれば、リンク先をバックアップして更新します。
+既存の `ja-readability.md` が今回の出力と一致する場合は、必要に応じて控えだけを更新します。
+一致せず、書き出しの控えでも確認できない場合は上書きを止めます。別の名前に移すなどしてからやり直してください。読み込み行の重複や似た行がある場合は、
+`CLAUDE.md` の対象行を整理してください。
+
+書き出し先は既定で `CLAUDE_CONFIG_DIR`、または `~/.claude` です。
+`--claude-dir <フォルダー>` で変更できます。標準入力と標準エラーの両方が端末なら、標準エラーに確認の問いを出します。
+非対話で書き出す場合は `--yes` を指定します。
+
 ## データの置き場
 
 すべて XDG に置き、Nix の store には書きません。
@@ -67,6 +93,9 @@ jr inbox                                           # 受け箱に置かれた物
 | `$XDG_DATA_HOME/ja-readability/findings/<年>/<id>.json` | 指摘 1 件 = 1 ファイル |
 | `$XDG_DATA_HOME/ja-readability/transcripts/<session_id>.jsonl` | 送ったときに写した会話(直し案を元の会話から作るため) |
 | `$XDG_DATA_HOME/ja-readability/inbox/<id>.json` | 受け箱(画面のアプリが開く物の知らせ) |
+| `$XDG_DATA_HOME/ja-readability/rules/rules.json` | ルールの正本 |
+| `$XDG_DATA_HOME/ja-readability/backups/` | 置き換える前のファイル |
+| `$XDG_STATE_HOME/ja-readability/export.json` | 書き出した Markdown の実体のパスごとのハッシュと版 |
 | `$XDG_CONFIG_HOME/ja-readability/config.toml` | 設定(`[transcript] max_bytes` など) |
 
 **指摘・ルール・会話の写しには、手元のリポジトリの内容が入ります。このリポジトリには入れません**

@@ -3163,7 +3163,7 @@ dependencies = [
 [[package]]
 name = "lievre-gpui"
 version = "0.0.0"
-source = "git+https://github.com/shiroinock/lievre?rev=92fa117929b14ee9da2357f33fc9d9738302d5b5#92fa117929b14ee9da2357f33fc9d9738302d5b5"
+source = "git+https://github.com/shiroinock/lievre?rev=7a6a06c8d19f6892ddfdd183a17ca3fcaae68ccd#7a6a06c8d19f6892ddfdd183a17ca3fcaae68ccd"
 dependencies = [
  "gpui-pre",
  "icu_segmenter",
@@ -6451,7 +6451,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

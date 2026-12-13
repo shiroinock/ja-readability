@@ -8,6 +8,7 @@ mod confirm;
 mod examples;
 mod hook;
 mod model;
+mod rules_cli;
 mod strings;
 mod watch;
 
@@ -42,6 +43,9 @@ enum Command {
     Send(SendArgs),
     /// 受け箱に置かれた物を、置かれた順に出す。
     Inbox,
+    /// ルールの正本を検証し、Claude Code 用の Markdown を書き出す。
+    #[command(subcommand)]
+    Rules(rules_cli::Command),
 }
 
 #[derive(clap::Args)]
@@ -115,6 +119,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Rules(command) => rules_cli::run(command, &dirs),
     }
 }
 

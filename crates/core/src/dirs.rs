@@ -62,6 +62,18 @@ impl Dirs {
         self.data.join("inbox")
     }
 
+    pub fn rules(&self) -> PathBuf {
+        self.data.join("rules")
+    }
+
+    pub fn rules_file(&self) -> PathBuf {
+        self.rules().join("rules.json")
+    }
+
+    pub fn backups(&self) -> PathBuf {
+        self.data.join("backups")
+    }
+
     /// データのフォルダからの相対パス(指摘の JSON に書く形)を、絶対パスにする。
     pub fn resolve(&self, relative: &str) -> PathBuf {
         self.data.join(Path::new(relative))

@@ -339,6 +339,7 @@ fn valid_date(date: &str) -> bool {
 fn id_year(id: &str) -> Result<&str> {
     // YYYY-MM-DD-NNNN。パスの区切りなどが紛れ込まないように形を確かめる。
     let ok = id.len() == 15
+        && id.is_ascii()
         && valid_date(&id[..10])
         && id.as_bytes()[10] == b'-'
         && id[11..].bytes().all(|c| c.is_ascii_digit());

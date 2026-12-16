@@ -370,6 +370,7 @@ fn fallback_includes_the_original_and_only_turns_before_the_target() {
         args.windows(2)
             .any(|pair| pair == ["--setting-sources", "user"])
     );
+    assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
     assert!(
         !args
             .iter()

@@ -38,6 +38,9 @@ Orca のチャットの中身も Claude Code なので、同じ入口が使え�
 モデルは設定ファイルの `[rewrite]` の `model` で指定できます。
 省略すると Claude Code の既定のモデルを使います。
 
+直し案を作る呼び出しで使える道具は `Read`・`Grep`・`Glob` だけで、MCP サーバーは読み込みません。
+元の会話で MCP の道具を使っていた場合、その結果は読めますが、呼び直すことはできません。
+
 Claude Code 2.1.346 で、`--setting-sources user` を指定すると元のプロジェクトで起動しても、
 プロジェクトとローカルの設定の `UserPromptSubmit`・`SessionStart` フックが動かず、
 OAuth で認証して会話の写しから分岐できることを確認しました。

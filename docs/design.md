@@ -99,7 +99,7 @@ Claude が元の会話の中に事実を見つけられないときは、事実�
 ```sh
 claude -p --resume <transcript の写し> --fork-session --no-session-persistence \
   --output-format json --json-schema "$(cat rewrite.schema.json)" \
-  --tools "Read,Grep,Glob" --strict-mcp-config --permission-mode dontAsk --max-turns 8 --model <モデル> "<プロンプト>"
+  --tools "Read,Grep,Glob" --strict-mcp-config --permission-mode dontAsk --setting-sources user --max-turns 8 --model <モデル> "<プロンプト>"
 ```
 
 分岐した会話には、読むだけの `Read`・`Grep`・`Glob` を渡し、MCP サーバーは読み込まない(`--strict-mcp-config`)。

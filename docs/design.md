@@ -79,6 +79,7 @@ Claude が元の会話の中に事実を見つけられないときは、事実�
         "answers": [{ "comment": "c1", "reply": "…", "status": "filled" }] } }
   ],
   "tags": ["指示語"],
+  "suggestedTags": ["指示語", "主語省略"],
   "note": "対象の関数名を添えるだけで読める",
   "confirmedAt": "…",
   "appliedIn": []
@@ -88,6 +89,8 @@ Claude が元の会話の中に事実を見つけられないときは、事実�
 - 範囲は、その版の本文の UTF-8 のバイトの位置と、引用(`exact`・`prefix`・`suffix`)の両方で持つ。位置がずれたときは引用で引き直す。
 - `status` は `draft`・`generating`・`failed`・`confirmed`・`discarded`。
 - `answers[].status` は `filled`(元の会話から補った)・`unknown`(見つからず `〔要確認〕` にした)・`declined`。
+- `tags` はユーザーが確定したタグ、`suggestedTags` は確定の画面で Claude が出した案。案の当たり外れはこの 2 つを比べて見る。
+  案が届かなかった指摘(失敗・届く前に確定)と古いファイルには `suggestedTags` が無い。空の配列は「当てはまるタグが無い」という案。
 
 ## 5. 直し案の作り方
 
@@ -128,13 +131,26 @@ claude -p --resume <transcript の写し> --fork-session --no-session-persistenc
 | 7 | 取り込み:案を作る・整える段・LLM の判定 |
 | 8 | 統計と、API の差し替え(任意) |
 
-### 要望(段 7 の先頭に割り当て済み)
+### タグの案(段 7 の先頭で作った)
 
-- 確定のとき、Claude がタグの案を出し、ユーザーは直すだけの形にしたい(今は、候補から手で選ぶ)。
-  案は、確定する版の本文・コメント・Claude の答えを `claude -p` の新しい呼び出し(会話は分岐しない)に渡し、
-  初期のタグと設定のタグの中から選ばせる(JSON Schema で縛る)。ユーザーが選んだ結果は、案の当たり外れの記録として残せる。
-- 段 7 の先頭に置く。LLM の呼び出しの土台(Sonnet・構造化出力・失敗の扱い)を、取り込みの案づくりや判定と共有できるため。
-  先にほしければ、段 4 のあとに独立した小さな PR としても入れられる(`ClaudeCli` と確定の画面にだけ触れる)。
+確定の画面を開くと Claude がタグの案を出し、ユーザーは足す・外すだけで確定する。
+
+- 呼び出し:元の会話を分岐しない新しい呼び出し。道具は渡さず、データのフォルダで流す。
+
+  ```sh
+  claude -p --no-session-persistence --output-format json --json-schema <schema> \
+    --tools "" --permission-mode dontAsk --setting-sources user --max-turns 4 --model sonnet
+  ```
+
+  `--setting-sources user` なので、project と local の hook は動かない。user の hook は動く。
+- 渡す物:元の本文、すべての版のコメントと Claude の答え、確定する版の本文。コメントは指摘の読みにくさを表すので、
+  最後の版だけでなく前の版の分も渡す。
+- 選べるタグ:初期のタグと `config.toml` の `[tags] extra` だけ。JSON Schema の `enum` で縛り、候補の外の答えは捨てる。
+- 待つ時間は 90 秒まで。起動できない・時間切れ・形が違うときは案を出さず、手で選ぶ。確定は止めない。
+  画面を離れるか確定すると、待っている呼び出しを止める。
+- 待つ間にユーザーが触ったタグは、あとから届いた案で変えない。
+- 構造化した答えをもらう呼び出し(`ClaudeCli::structured`)は、この先の取り込みの案づくりと判定でも使う。
+
 - 段 6 は 2 つに分ける:6-a は core と CLI(検査の枠・検査器・textlint・`jr rules test`)、6-b は画面(lievre に Table を足してから、検査の結果の表)。
 
 ## 8. リポジトリの決まり

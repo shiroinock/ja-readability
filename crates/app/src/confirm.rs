@@ -13,7 +13,12 @@ pub fn can_confirm(finding: &Finding) -> bool {
 }
 
 pub enum Decision<'a> {
-    Confirm { tags: &'a [String], note: &'a str },
+    Confirm {
+        tags: &'a [String],
+        /// Claude の案。届かなかったときは None。
+        suggested: Option<&'a [String]>,
+        note: &'a str,
+    },
     Discard,
 }
 
@@ -79,10 +84,15 @@ pub fn commit(
 ) -> Result<Finding> {
     let mut current = read_for_decision(store, previewed, &decision)?;
     match decision {
-        Decision::Confirm { tags, note } => {
+        Decision::Confirm {
+            tags,
+            suggested,
+            note,
+        } => {
             current.status = Status::Confirmed;
             current.confirmed_at = Some(now.to_rfc3339_opts(SecondsFormat::Secs, false));
             current.tags = tags.to_vec();
+            current.suggested_tags = suggested.map(<[String]>::to_vec);
             let note = note.trim();
             current.note = (!note.is_empty()).then(|| note.to_owned());
         }
@@ -94,34 +104,63 @@ pub fn commit(
 
 pub struct Tags {
     pub options: Vec<String>,
+    /// 案を頼むときの候補。初期のタグと設定のタグだけで、指摘に残っていた古いタグは含まない。
+    pub candidates: Vec<String>,
     pub selected: Vec<String>,
+    /// ユーザーが押した候補。あとから届く案で上書きしない。
+    touched: Vec<String>,
 }
 
 impl Tags {
     pub fn new(extra: &[String], existing: &[String]) -> Self {
         let mut options = Vec::new();
-        for tag in strings::INITIAL_TAGS
-            .iter()
-            .copied()
-            .chain(extra.iter().chain(existing).map(String::as_str))
-            .map(str::trim)
-        {
+        let add = |options: &mut Vec<String>, tag: &str| {
+            let tag = tag.trim();
             if !tag.is_empty() && !options.iter().any(|option| option == tag) {
                 options.push(tag.to_owned());
             }
+        };
+        for tag in strings::INITIAL_TAGS
+            .iter()
+            .copied()
+            .chain(extra.iter().map(String::as_str))
+        {
+            add(&mut options, tag);
+        }
+        let candidates = options.clone();
+        for tag in existing {
+            add(&mut options, tag);
         }
         let selected = options
             .iter()
             .filter(|option| existing.iter().any(|tag| tag.trim() == *option))
             .cloned()
             .collect();
-        Self { options, selected }
+        Self {
+            options,
+            candidates,
+            selected,
+            touched: Vec::new(),
+        }
+    }
+
+    /// 案のタグを選ぶ。ユーザーがもう触ったタグは変えない。
+    pub fn suggest(&mut self, suggested: &[String]) {
+        for tag in &self.options {
+            if suggested.contains(tag)
+                && !self.touched.contains(tag)
+                && !self.selected.contains(tag)
+            {
+                self.selected.push(tag.clone());
+            }
+        }
     }
 
     pub fn set(&mut self, index: usize, selected: bool) {
         let Some(tag) = self.options.get(index) else {
             return;
         };
+        self.touched.push(tag.clone());
         self.selected.retain(|existing| existing != tag);
         if selected {
             self.selected.push(tag.clone());
@@ -198,11 +237,27 @@ mod tests {
             &["旧タグ".into(), "構成".into()],
         );
         assert_eq!(&tags.options[7..], ["用語", "旧タグ"]);
+        assert_eq!(&tags.candidates[7..], ["用語"]);
         assert_eq!(tags.selected, ["構成", "旧タグ"]);
         tags.set(7, true);
         tags.set(7, true);
         tags.set(5, false);
         assert_eq!(tags.selected, ["旧タグ", "用語"]);
+    }
+
+    #[test]
+    fn a_late_suggestion_keeps_what_the_user_already_chose() {
+        let mut tags = Tags::new(&[], &[]);
+        tags.set(0, true);
+        tags.set(1, true);
+        tags.set(1, false);
+        tags.suggest(&[
+            "指示語".into(),
+            "主語省略".into(),
+            "長文".into(),
+            "候補の外".into(),
+        ]);
+        assert_eq!(tags.selected, ["指示語", "長文"]);
     }
 
     #[test]
@@ -235,13 +290,19 @@ mod tests {
         store.save(&current).unwrap();
         let tags = ["指示語".into(), "用語".into()];
         let now = Local::now();
+        let suggested = ["指示語".into(), "長文".into()];
         let decision = || Decision::Confirm {
             tags: &tags,
+            suggested: Some(&suggested),
             note: " \n一行目\n二行目　\n",
         };
         let confirmed = commit(&store, &previewed, decision(), now).unwrap();
         assert_eq!(confirmed.status, Status::Confirmed);
         assert_eq!(confirmed.tags, tags);
+        assert_eq!(
+            confirmed.suggested_tags.as_deref(),
+            Some(suggested.as_slice())
+        );
         assert_eq!(confirmed.note.as_deref(), Some("一行目\n二行目"));
         assert_eq!(
             confirmed.confirmed_at,
@@ -264,6 +325,7 @@ mod tests {
         for decision in [
             Decision::Confirm {
                 tags: &[],
+                suggested: None,
                 note: "",
             },
             Decision::Discard,
@@ -321,6 +383,7 @@ mod tests {
         for decision in [
             Decision::Confirm {
                 tags: &[],
+                suggested: None,
                 note: "",
             },
             Decision::Discard,

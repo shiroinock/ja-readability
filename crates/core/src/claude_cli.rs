@@ -9,11 +9,21 @@ use serde::Deserialize;
 use crate::backend::{Backend, BackendError, RewriteRequest, RewriteResult};
 use crate::dirs::Dirs;
 use crate::finding::Answer;
-use crate::proc::{Command, Env, RunError, Runner, redact};
+use crate::proc::{CancelHandle, Command, Env, RunError, Runner, redact};
 use crate::prompt::Prompt;
 use crate::transcript;
 
 const REWRITE_SCHEMA: &str = include_str!("../../../schemas/rewrite.schema.json");
+
+/// 会話を分岐せず、道具も渡さず、JSON Schema で縛った答えを 1 つもらう依頼。
+#[derive(Clone, Debug)]
+pub struct StructuredRequest<'a> {
+    pub prompt: String,
+    pub schema: &'a str,
+    pub model: &'a str,
+    pub timeout: Duration,
+    pub cancel: CancelHandle,
+}
 
 #[derive(Clone, Debug)]
 pub struct ClaudeCli {
@@ -35,6 +45,87 @@ impl ClaudeCli {
         Ok(Self::new(runner, path))
     }
 
+    /// 直し案でない LLM の呼び出し(タグの案など)の共通の形。元の会話を分岐せず、
+    /// データのフォルダで、道具なしで流す。返すのは `structured_output` の中身で、
+    /// 形の確かめは呼び出し側でする。
+    pub fn structured(
+        &self,
+        req: StructuredRequest<'_>,
+    ) -> Result<serde_json::Value, BackendError> {
+        let command = self
+            .command(self.runner.data_dir())
+            .args([
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+                "--json-schema",
+                req.schema,
+                "--tools",
+                "",
+                "--permission-mode",
+                "dontAsk",
+                "--setting-sources",
+                "user",
+                "--max-turns",
+                "4",
+                "--model",
+                req.model,
+            ])
+            .stdin(req.prompt.into_bytes());
+        Ok(self.invoke(&command, req.timeout, &req.cancel)?.1)
+    }
+
+    fn command(&self, cwd: &Path) -> Command {
+        Command::new("claude", self.claude_path.clone())
+            .cwd(cwd)
+            .env(Env {
+                remove: vec!["CLAUDECODE".into()],
+            })
+            .arg("-p")
+    }
+
+    /// 起こして返事を読む。失敗の扱いはここに 1 つにまとめる。
+    fn invoke(
+        &self,
+        command: &Command,
+        timeout: Duration,
+        cancel: &CancelHandle,
+    ) -> Result<(CliReply, serde_json::Value), BackendError> {
+        let output = self
+            .runner
+            .run_output_timeout(command, timeout, cancel)
+            .map_err(|error| match error {
+                RunError::Cancelled => BackendError::Cancelled,
+                RunError::Timeout => BackendError::Timeout,
+                RunError::Spawn(error) | RunError::Io(error) => BackendError::Io(error),
+            })?;
+
+        let reply = serde_json::from_slice::<CliReply>(&output.stdout).ok();
+        if let Some(reply) = &reply
+            && let Some(error) = reply.usage_error()
+        {
+            return Err(error);
+        }
+        let failed = || BackendError::Failed {
+            code: output.status.code(),
+            stderr_tail: stderr_tail(&output.stderr),
+        };
+        if !output.status.success() {
+            return Err(failed());
+        }
+        let Some(mut reply) = reply else {
+            return Err(BackendError::NoStructuredOutput);
+        };
+        if reply.is_error {
+            return Err(failed());
+        }
+        let structured = reply
+            .structured_output
+            .take()
+            .ok_or(BackendError::NoStructuredOutput)?;
+        Ok((reply, structured))
+    }
+
     fn run(
         &self,
         req: &RewriteRequest,
@@ -48,12 +139,7 @@ impl ClaudeCli {
             .as_deref()
             .filter(|cwd| cwd.is_dir())
             .unwrap_or(self.runner.data_dir());
-        let mut command = Command::new("claude", self.claude_path.clone())
-            .cwd(cwd)
-            .env(Env {
-                remove: vec!["CLAUDECODE".into()],
-            })
-            .arg("-p");
+        let mut command = self.command(cwd);
         if let Some(resume) = resume {
             command = command.arg("--resume").arg(resume).arg("--fork-session");
         }
@@ -80,37 +166,7 @@ impl ClaudeCli {
             command = command.arg("--model").arg(model);
         }
         let command = command.stdin(std::mem::take(&mut prompt.text).into_bytes());
-        let output = self
-            .runner
-            .run_output_timeout(&command, timeout, &req.cancel)
-            .map_err(|error| match error {
-                RunError::Cancelled => BackendError::Cancelled,
-                RunError::Timeout => BackendError::Timeout,
-                RunError::Spawn(error) | RunError::Io(error) => BackendError::Io(error),
-            })?;
-
-        let reply = serde_json::from_slice::<CliReply>(&output.stdout).ok();
-        if let Some(reply) = &reply
-            && let Some(error) = reply.usage_error()
-        {
-            return Err(error);
-        }
-        let failed = || BackendError::Failed {
-            code: output.status.code(),
-            stderr_tail: stderr_tail(&output.stderr),
-        };
-        if !output.status.success() {
-            return Err(failed());
-        }
-        let Some(reply) = reply else {
-            return Err(BackendError::NoStructuredOutput);
-        };
-        if reply.is_error {
-            return Err(failed());
-        }
-        let structured = reply
-            .structured_output
-            .ok_or(BackendError::NoStructuredOutput)?;
+        let (reply, structured) = self.invoke(&command, timeout, &req.cancel)?;
         let structured: Structured =
             serde_json::from_value(structured).map_err(|_| BackendError::NoStructuredOutput)?;
         let mut text = structured.text;

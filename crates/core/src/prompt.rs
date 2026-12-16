@@ -88,7 +88,7 @@ fn write_comments(text: &mut String, comments: &[Comment]) {
     text.push_str("</comments>\n");
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

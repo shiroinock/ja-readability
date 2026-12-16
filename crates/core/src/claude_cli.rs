@@ -154,6 +154,9 @@ impl ClaudeCli {
             REWRITE_SCHEMA,
             "--tools",
             "Read,Grep,Glob",
+            // --tools は組み込みの道具だけを絞る。本文に仕込まれた指示で MCP の道具が
+            // 呼ばれないように、MCP サーバーを 1 つも読み込まない。
+            "--strict-mcp-config",
             "--permission-mode",
             "dontAsk",
             // Claude Code 2.1.346 で確認。元のプロジェクトで起動しても、

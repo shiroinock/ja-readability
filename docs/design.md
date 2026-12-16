@@ -99,8 +99,12 @@ Claude が元の会話の中に事実を見つけられないときは、事実�
 ```sh
 claude -p --resume <transcript の写し> --fork-session --no-session-persistence \
   --output-format json --json-schema "$(cat rewrite.schema.json)" \
-  --tools "Read,Grep,Glob" --permission-mode dontAsk --max-turns 8 --model <モデル> "<プロンプト>"
+  --tools "Read,Grep,Glob" --strict-mcp-config --permission-mode dontAsk --max-turns 8 --model <モデル> "<プロンプト>"
 ```
+
+分岐した会話には、読むだけの `Read`・`Grep`・`Glob` を渡し、MCP サーバーは読み込まない(`--strict-mcp-config`)。
+`--tools` は組み込みの道具しか絞らないので、これが無いと、本文に仕込まれた指示でユーザーが許可済みの MCP の道具が呼ばれうる。
+元の会話で MCP の道具を使っていても、その呼び出しと結果は transcript に残っているので、分岐した先で読める(2.1.347 で確かめた)。
 
 `claude`(Claude Code の CLI)で次を確かめた(2.1.337)。
 

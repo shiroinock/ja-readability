@@ -129,6 +129,7 @@ fn passes_the_transcript_and_flags_in_order_and_falls_back_to_data_cwd() {
         [
             "--tools",
             "Read,Grep,Glob",
+            "--strict-mcp-config",
             "--permission-mode",
             "dontAsk",
             "--setting-sources",

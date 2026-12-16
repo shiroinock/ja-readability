@@ -158,8 +158,6 @@ impl ConfirmView {
                     }
                     Err(_) => Suggestion::Failed,
                 };
-                view.discard_requested = false;
-                view.discard_draft_requested = false;
                 cx.notify();
             });
         });

@@ -62,6 +62,9 @@ impl ClaudeCli {
                 req.schema,
                 "--tools",
                 "",
+                // --tools は組み込みの道具だけを絞る。MCP の道具は許可の設定しだいで動くので、
+                // MCP サーバーを 1 つも読み込まない。
+                "--strict-mcp-config",
                 "--permission-mode",
                 "dontAsk",
                 "--setting-sources",

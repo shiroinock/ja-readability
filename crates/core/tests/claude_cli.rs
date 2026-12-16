@@ -624,6 +624,7 @@ fn suggests_tags_with_a_fresh_toolless_call() {
         [
             "--tools",
             "",
+            "--strict-mcp-config",
             "--permission-mode",
             "dontAsk",
             "--setting-sources",

@@ -135,11 +135,11 @@ claude -p --resume <transcript の写し> --fork-session --no-session-persistenc
 
 確定の画面を開くと Claude がタグの案を出し、ユーザーは足す・外すだけで確定する。
 
-- 呼び出し:元の会話を分岐しない新しい呼び出し。道具は渡さず、データのフォルダで流す。
+- 呼び出し:元の会話を分岐しない新しい呼び出し。組み込みの道具は渡さず、MCP サーバーも読み込まず、データのフォルダで流す。
 
   ```sh
   claude -p --no-session-persistence --output-format json --json-schema <schema> \
-    --tools "" --permission-mode dontAsk --setting-sources user --max-turns 4 --model sonnet
+    --tools "" --strict-mcp-config --permission-mode dontAsk --setting-sources user --max-turns 4 --model sonnet
   ```
 
   `--setting-sources user` なので、project と local の hook は動かない。user の hook は動く。

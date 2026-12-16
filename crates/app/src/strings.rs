@@ -159,6 +159,15 @@ pub const DISCARD_SAVED_COMMENT_DRAFT_PROMPT: &str = "コメントの下書き�
 pub const CONFIRM_TAGS_FAILED: &str = "タグの設定を読み込めません";
 pub const CONFIRM_TAGS_HINT: &str =
     "タグを追加するには設定ファイルの [tags] extra に書いてください";
+pub const SUGGESTING_TAGS: &str = "Claude がタグの案を作っています…待たずに選んでも構いません。";
+pub const SUGGESTED_TAGS: &str = "Claude の案を選んだ状態にしました。足す・外すで直してください。";
+pub const SUGGESTED_NOTHING: &str =
+    "Claude は当てはまるタグを挙げませんでした。手で選んでください。";
+pub const SUGGEST_FAILED: &str = "タグの案を作れませんでした。手で選んでください。";
+pub const SUGGESTED_MARK: &str = "案";
+pub fn suggested_tag(tag: &str) -> String {
+    format!("{tag}（Claude の案）")
+}
 pub const INITIAL_TAGS: [&str; 7] = [
     "指示語",
     "主語省略",

@@ -1,11 +1,17 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use chrono::Local;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
+use ja_readability_core::claude_cli::ClaudeCli;
+use ja_readability_core::dirs::Dirs;
 use ja_readability_core::finding::{Finding, Findings};
+use ja_readability_core::proc::CancelGuard;
+use ja_readability_core::tags::TagRequest;
 use lievre_gpui::ui::button::{Badge, Button, Variant};
 use lievre_gpui::ui::prose_view::ProseView;
 use lievre_gpui::ui::text::{Heading, HeadingSize, Text, TextSize};
@@ -25,6 +31,24 @@ pub(super) enum ConfirmEvent {
     CommentDraftDiscarded,
 }
 
+/// タグの案を作る口。試験と見本では作り物に差し替える。
+pub(super) type TagSuggester = Arc<dyn Fn(&TagRequest) -> Result<Vec<String>> + Send + Sync>;
+
+pub(super) fn claude_suggester(dirs: Dirs) -> TagSuggester {
+    Arc::new(move |request| Ok(ClaudeCli::from_dirs(&dirs)?.suggest_tags(request)?))
+}
+
+enum Suggestion {
+    /// 案を頼まない画面(確定済み・破棄だけ)。
+    Off,
+    Waiting {
+        _cancel: CancelGuard,
+        _complete: Task<()>,
+    },
+    Ready(Vec<String>),
+    Failed,
+}
+
 pub(super) struct ConfirmView {
     finding: Finding,
     store: Option<Findings>,
@@ -32,6 +56,7 @@ pub(super) struct ConfirmView {
     round: u32,
     unknowns: usize,
     tags: Tags,
+    suggestion: Suggestion,
     note: Option<Entity<Textarea>>,
     tags_failed: bool,
     save_error: Option<&'static str>,
@@ -47,6 +72,7 @@ impl ConfirmView {
         finding: Finding,
         store: Option<Findings>,
         extra_tags: Result<Vec<String>>,
+        suggester: Option<TagSuggester>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -81,19 +107,84 @@ impl ConfirmView {
             .detach();
             input
         });
-        Self {
+        let mut view = Self {
             finding,
             store,
             prose,
             round,
             unknowns,
             tags,
+            suggestion: Suggestion::Off,
             note,
             tags_failed,
             save_error: None,
             discard_requested: false,
             discard_draft_requested: false,
             finished: false,
+        };
+        if view.note.is_some()
+            && let Some(suggester) = suggester
+        {
+            view.request_suggestion(suggester, cx);
+        }
+        view
+    }
+
+    fn request_suggestion(&mut self, suggester: TagSuggester, cx: &mut Context<Self>) {
+        // 選べるタグは、初期のタグと設定のタグだけ(指摘に残っていた古いタグは渡さない)。
+        let request = TagRequest::new(&self.finding, self.tags.candidates.clone());
+        let cancel = request.cancel.guard();
+        let (send, receive) = async_channel::bounded(1);
+        let thread = std::thread::Builder::new()
+            .name("jr-tags".into())
+            .spawn(move || {
+                let _ = send.send_blocking(suggester(&request));
+            });
+        if thread.is_err() {
+            self.suggestion = Suggestion::Failed;
+            return;
+        }
+        let complete = cx.spawn(async move |view, cx| {
+            let result = receive.recv().await;
+            let _ = view.update(cx, |view, cx| {
+                view.suggestion = match result {
+                    Ok(Ok(tags)) => {
+                        view.tags.suggest(&tags);
+                        Suggestion::Ready(tags)
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("jr: タグの案を作れない: {error:#}");
+                        Suggestion::Failed
+                    }
+                    Err(_) => Suggestion::Failed,
+                };
+                cx.notify();
+            });
+        });
+        self.suggestion = Suggestion::Waiting {
+            _cancel: cancel,
+            _complete: complete,
+        };
+    }
+
+    /// 待っている呼び出しを止める(画面やアプリを閉じるとき)。
+    pub(super) fn stop_suggestion(&mut self) {
+        if matches!(self.suggestion, Suggestion::Waiting { .. }) {
+            self.suggestion = Suggestion::Off;
+        }
+    }
+
+    #[cfg(feature = "capture")]
+    pub(super) fn show_sample_suggestion(&mut self, tags: Vec<String>, cx: &mut Context<Self>) {
+        self.tags.suggest(&tags);
+        self.suggestion = Suggestion::Ready(tags);
+        cx.notify();
+    }
+
+    fn suggested(&self) -> Option<&[String]> {
+        match &self.suggestion {
+            Suggestion::Ready(tags) => Some(tags),
+            _ => None,
         }
     }
 
@@ -113,6 +204,10 @@ impl ConfirmView {
             let Some(note) = &self.note else { return };
             Decision::Confirm {
                 tags: &self.tags.selected,
+                suggested: match &self.suggestion {
+                    Suggestion::Ready(tags) => Some(tags),
+                    _ => None,
+                },
                 note: note.read(cx).text(),
             }
         };
@@ -130,6 +225,7 @@ impl ConfirmView {
         match commit(store, &self.finding, decision, Local::now()) {
             Ok(finding) => {
                 self.finished = true;
+                self.stop_suggestion();
                 self.finding = finding;
                 cx.emit(ConfirmEvent::Saved);
             }
@@ -275,6 +371,16 @@ impl ConfirmView {
         }
     }
 
+    fn suggestion_note(&self) -> Option<&'static str> {
+        match &self.suggestion {
+            Suggestion::Off => None,
+            Suggestion::Waiting { .. } => Some(strings::SUGGESTING_TAGS),
+            Suggestion::Ready(tags) if tags.is_empty() => Some(strings::SUGGESTED_NOTHING),
+            Suggestion::Ready(_) => Some(strings::SUGGESTED_TAGS),
+            Suggestion::Failed => Some(strings::SUGGEST_FAILED),
+        }
+    }
+
     fn tag_options(&self, cx: &Context<Self>) -> impl IntoElement {
         let palette = *cx.palette();
         div()
@@ -283,12 +389,17 @@ impl ConfirmView {
             .gap_2()
             .children(self.tags.options.iter().enumerate().map(|(index, tag)| {
                 let checked = self.tags.selected.contains(tag);
+                let suggested = self.suggested().is_some_and(|tags| tags.contains(tag));
                 let selector = format!("confirm-tag-{index}");
                 div()
                     .id(gpui::SharedString::from(selector.clone()))
                     .debug_selector(|| selector)
                     .role(gpui::Role::CheckBox)
-                    .aria_label(tag.clone())
+                    .aria_label(if suggested {
+                        strings::suggested_tag(tag)
+                    } else {
+                        tag.clone()
+                    })
                     .aria_toggled(if checked {
                         gpui::Toggled::True
                     } else {
@@ -335,6 +446,17 @@ impl ConfirmView {
                             }),
                     )
                     .child(Text::new(tag.clone()).size(TextSize::Small))
+                    .when(suggested, |chip| {
+                        chip.child(
+                            div()
+                                .debug_selector(move || format!("confirm-suggested-{index}"))
+                                .child(
+                                    Text::new(strings::SUGGESTED_MARK)
+                                        .size(TextSize::Small)
+                                        .muted(),
+                                ),
+                        )
+                    })
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.tags.set(index, !checked);
                         view.discard_requested = false;
@@ -357,6 +479,18 @@ impl Render for ConfirmView {
                 self.finding.note.as_deref().unwrap_or_default(),
             ),
         };
+        let suggested = if editable {
+            self.suggested()
+        } else {
+            self.finding.suggested_tags.as_deref()
+        };
+        let suggested = suggested.map(|tags| {
+            if tags.is_empty() {
+                strings::EMPTY_FIELD.to_owned()
+            } else {
+                tags.join("、")
+            }
+        });
         let preview = Preview::new(&self.finding, tags, note);
         let draft_warning = self.draft_warning(preview.has_comment_draft);
         div()
@@ -476,6 +610,20 @@ impl Render for ConfirmView {
                                             .flex_col()
                                             .gap_2()
                                             .child(Heading::new(strings::TAGS).level(2))
+                                            .when_some(self.suggestion_note(), |tags, note| {
+                                                tags.child(
+                                                    div()
+                                                        .id("confirm-suggestion")
+                                                        .debug_selector(|| {
+                                                            "confirm-suggestion".into()
+                                                        })
+                                                        .child(
+                                                            Text::new(note)
+                                                                .size(TextSize::Small)
+                                                                .muted(),
+                                                        ),
+                                                )
+                                            })
                                             .child(self.tag_options(cx))
                                             .child(
                                                 Text::new(strings::CONFIRM_TAGS_HINT)
@@ -559,6 +707,9 @@ impl Render for ConfirmView {
                                                     preview.tags.join("、")
                                                 },
                                             ))
+                                            .when_some(suggested, |preview, suggested| {
+                                                preview.child(preview_row("suggested", suggested))
+                                            })
                                             .child(preview_row(
                                                 "note",
                                                 if preview.note.trim().is_empty() {
@@ -670,7 +821,7 @@ fn preview_row(label: &'static str, value: String) -> impl IntoElement {
         .gap_2()
         .child(
             div()
-                .w(px(62.))
+                .w(px(72.))
                 .flex_none()
                 .child(Text::new(label).size(TextSize::Small).muted()),
         )
@@ -684,6 +835,10 @@ fn preview_row(label: &'static str, value: String) -> impl IntoElement {
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::{Duration, Instant};
+
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use ja_readability_core::finding::Status;
     use lievre_gpui::core::theme::Mode;
@@ -703,6 +858,44 @@ mod tests {
         root: Entity<FindingList>,
     }
 
+    fn fake_suggester(
+        result: std::result::Result<Vec<&'static str>, &'static str>,
+    ) -> (TagSuggester, Receiver<TagRequest>, Sender<()>) {
+        let (seen, requests) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let suggester: TagSuggester = Arc::new(move |request: &TagRequest| {
+            seen.send(request.clone()).unwrap();
+            while !request.cancel.is_cancelled() {
+                if wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(5))
+                    .is_ok()
+                {
+                    return match &result {
+                        Ok(tags) => Ok(tags.iter().map(|tag| (*tag).into()).collect()),
+                        Err(message) => Err(anyhow::anyhow!(*message)),
+                    };
+                }
+            }
+            Err(anyhow::anyhow!("取り消し"))
+        });
+        (suggester, requests, release)
+    }
+
+    fn wait_for_suggestion(cx: &mut VisualTestContext, page: &Entity<ConfirmView>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            draw(cx);
+            if cx.read(|cx| !matches!(page.read(cx).suggestion, Suggestion::Waiting { .. })) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "案が届かない");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     impl Fixture {
         fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
             Self::open_with(cx, |_| {})
@@ -712,6 +905,15 @@ mod tests {
             cx: &mut TestAppContext,
             prepare: impl FnOnce(&mut Finding),
         ) -> (Self, &mut VisualTestContext) {
+            Self::open_suggesting(cx, None, prepare)
+        }
+
+        fn open_suggesting(
+            cx: &mut TestAppContext,
+            suggester: Option<TagSuggester>,
+            prepare: impl FnOnce(&mut Finding),
+        ) -> (Self, &mut VisualTestContext) {
+            cx.background_executor.allow_parking();
             let temp = tempfile::tempdir().unwrap();
             let dirs = temporary_dirs(temp.path());
             let store = Findings::new(&dirs);
@@ -728,6 +930,7 @@ mod tests {
                 FindingList {
                     dirs: Some(dirs),
                     model: Model::new(vec![finding], Default::default()),
+                    tag_suggester: suggester,
                     ..Default::default()
                 }
             });
@@ -1063,5 +1266,117 @@ mod tests {
         assert_eq!(fixture.current().status, Status::Failed);
         click(cx, "confirm-discard");
         assert_eq!(fixture.current().status, Status::Discarded);
+    }
+
+    #[gpui::test]
+    fn suggested_tags_arrive_selected_and_are_recorded_with_the_fix(cx: &mut TestAppContext) {
+        let (suggester, requests, release) = fake_suggester(Ok(vec!["指示語", "長文"]));
+        let (fixture, cx) = Fixture::open_suggesting(cx, Some(suggester), |_| {});
+        let request = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(request.candidates.last().map(String::as_str), Some("用語"));
+        assert_eq!(request.comments.len(), 3);
+        assert!(request.comments[0].reply.is_some());
+        let page = fixture.page(cx);
+        draw(cx);
+        assert!(cx.debug_bounds("confirm-suggestion").is_some());
+        assert!(cx.debug_bounds("confirm-suggested-0").is_none());
+        release.send(()).unwrap();
+        wait_for_suggestion(cx, &page);
+        assert!(cx.debug_bounds("confirm-suggested-0").is_some());
+        assert!(cx.debug_bounds("confirm-suggested-4").is_some());
+        // 長文を外し、用語を足す。
+        click(cx, "confirm-tag-4");
+        click(cx, "confirm-tag-7");
+        click(cx, "confirm-save");
+        let saved = fixture.current();
+        assert_eq!(saved.tags, ["指示語", "用語"]);
+        assert_eq!(saved.suggested_tags.unwrap(), ["指示語", "長文"]);
+    }
+
+    #[gpui::test]
+    fn a_failed_suggestion_leaves_manual_selection(cx: &mut TestAppContext) {
+        let (suggester, _requests, release) = fake_suggester(Err("起動できない"));
+        let (fixture, cx) = Fixture::open_suggesting(cx, Some(suggester), |_| {});
+        let page = fixture.page(cx);
+        release.send(()).unwrap();
+        wait_for_suggestion(cx, &page);
+        assert!(cx.read(|cx| matches!(page.read(cx).suggestion, Suggestion::Failed)));
+        click(cx, "confirm-tag-0");
+        click(cx, "confirm-save");
+        let saved = fixture.current();
+        assert_eq!(saved.status, Status::Confirmed);
+        assert_eq!(saved.tags, ["指示語"]);
+        assert_eq!(saved.suggested_tags, None);
+    }
+
+    #[gpui::test]
+    fn leaving_or_confirming_while_waiting_stops_the_call(cx: &mut TestAppContext) {
+        let (suggester, requests, _release) = fake_suggester(Ok(vec!["指示語"]));
+        let (fixture, window) = Fixture::open_suggesting(cx, Some(suggester), |_| {});
+        let first = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        click(window, "confirm-back");
+        assert!(first.cancel.is_cancelled());
+        click(window, "annotate-confirm");
+        let second = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        click(window, "confirm-save");
+        assert!(second.cancel.is_cancelled());
+        let saved = fixture.current();
+        assert_eq!(saved.status, Status::Confirmed);
+        assert!(saved.tags.is_empty());
+        assert_eq!(saved.suggested_tags, None);
+    }
+
+    /// 本物の `claude` で、確定の画面を開く → 案が届く → 直して確定、を通す。
+    /// データは一時のフォルダで、project と local の hook が動かないことも確かめる。
+    #[gpui::test]
+    #[ignore = "Claude Code の認証が要り、トークンを使う"]
+    fn real_claude_suggests_tags(cx: &mut TestAppContext) {
+        if std::env::var("JR_REAL_CLAUDE_E2E").as_deref() != Ok("1") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = temporary_dirs(temp.path());
+        let project = dirs.data.join(".claude");
+        std::fs::create_dir_all(&project).unwrap();
+        for (file, event) in [
+            ("settings.json", "SessionStart"),
+            ("settings.local.json", "UserPromptSubmit"),
+        ] {
+            let marker = temp.path().join(event);
+            let settings = serde_json::json!({
+                "hooks": { event: [{ "hooks": [{
+                    "type": "command",
+                    "command": format!("touch '{}'", marker.display()),
+                }] }] }
+            });
+            std::fs::write(project.join(file), settings.to_string()).unwrap();
+        }
+        let suggester = claude_suggester(dirs);
+        // 案づくりは上の一時のフォルダで流し、指摘は Fixture の一時のフォルダに置く。
+        let (fixture, cx) = Fixture::open_suggesting(cx, Some(suggester), |_| {});
+        let page = fixture.page(cx);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while cx.read(|cx| matches!(page.read(cx).suggestion, Suggestion::Waiting { .. })) {
+            assert!(Instant::now() < deadline, "案が届かない");
+            std::thread::sleep(Duration::from_millis(100));
+            draw(cx);
+        }
+        let suggested = cx.read(|cx| page.read(cx).suggested().map(<[String]>::to_vec));
+        let suggested = suggested.expect("案が作れなかった");
+        assert_eq!(cx.read(|cx| page.read(cx).tags.selected.clone()), suggested);
+        // 「その他」を押して直す。
+        click(cx, "confirm-tag-6");
+        click(cx, "confirm-save");
+        let saved = fixture.current();
+        assert_eq!(saved.status, Status::Confirmed);
+        assert_eq!(saved.suggested_tags.as_ref(), Some(&suggested));
+        assert_ne!(saved.tags, suggested);
+        println!("suggestedTags = {suggested:?}\ntags = {:?}", saved.tags);
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            assert!(
+                !temp.path().join(event).exists(),
+                "{event} の hook が動いた"
+            );
+        }
     }
 }

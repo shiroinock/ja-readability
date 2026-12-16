@@ -8,6 +8,7 @@
 //! - `send`: 応答を指摘として保存し、受け箱に置く(`jr send` の本体)
 //! - `rewrite`: 指摘のコメントから直し案を頼み、新しい版にする
 //! - `backend`・`claude_cli`: 直し案の入出力と Claude Code の呼び出し
+//! - `tags`: 確定のときのタグの案
 
 pub mod backend;
 pub mod check;
@@ -23,6 +24,7 @@ pub mod project;
 pub mod rewrite;
 pub mod rules;
 pub mod send;
+pub mod tags;
 pub mod transcript;
 
 mod checks;

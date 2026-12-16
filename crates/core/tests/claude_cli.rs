@@ -12,6 +12,7 @@ use ja_readability_core::finding::{
 };
 use ja_readability_core::proc::{CancelHandle, Runner};
 use ja_readability_core::rewrite::{RewriteContext, mark_failed, request_rewrite};
+use ja_readability_core::tags::TagRequest;
 use serde_json::{Value, json};
 
 const OK: &str = r#"printf '%s\n' '{"structured_output":{"text":"parseDate を直しました。","answers":[{"comment":"c1","status":"filled","reply":"関数名を補いました。"}],"changes":[{"summary":"関数名を補う"}]},"total_cost_usd":0.12,"modelUsage":{"claude-example":{}}}'"#;
@@ -548,4 +549,142 @@ fn comments_without_an_answer_become_unknown() {
     assert_eq!(generated.answers[1].status, AnswerStatus::Unknown);
     assert_eq!(generated.unknowns, ["c2"]);
     assert_eq!(generated.extra["warnings"].as_array().unwrap().len(), 2);
+}
+
+fn tag_request() -> TagRequest {
+    let mut finding = Finding::new_draft(
+        "2026-01-01-0042".into(),
+        Source::ClaudeCode,
+        Project {
+            name: "example-app".into(),
+            cwd: None,
+            branch: None,
+            extra: Extra::new(),
+        },
+        None,
+        "この関数を直しました。".into(),
+    );
+    finding.rounds[0].comments.push(comment());
+    let mut next = finding.rounds[0].clone();
+    next.n = 2;
+    next.text = "parseDate を直しました。".into();
+    next.comments.clear();
+    next.generated = Some(ja_readability_core::finding::Generated {
+        at: "2026-01-01T00:00:00+00:00".into(),
+        backend: "claude-cli".into(),
+        model: None,
+        fork: None,
+        answers: vec![Answer {
+            comment: "c1".into(),
+            status: AnswerStatus::Filled,
+            reply: "関数名を補いました。".into(),
+        }],
+        unknowns: Vec::new(),
+        cost_usd: None,
+        extra: Extra::new(),
+    });
+    finding.rounds.push(next);
+    TagRequest::new(
+        &finding,
+        ["指示語", "主語省略", "用語"].map(String::from).to_vec(),
+    )
+}
+
+fn tags_reply(tags: Value) -> String {
+    format!(
+        "printf '%s\\n' '{}'",
+        json!({ "structured_output": { "tags": tags } })
+    )
+}
+
+#[test]
+fn suggests_tags_with_a_fresh_toolless_call() {
+    let fixture = Fixture::new(&tags_reply(json!(["用語", "指示語", "指示語"])));
+    let tags = fixture.cli.suggest_tags(&tag_request()).unwrap();
+    assert_eq!(tags, ["指示語", "用語"]);
+
+    let args = fixture.args();
+    assert_eq!(
+        &args[..5],
+        [
+            "-p",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+            "--json-schema",
+        ]
+    );
+    let schema: Value = serde_json::from_str(&args[5]).unwrap();
+    assert_eq!(
+        schema["properties"]["tags"]["items"]["enum"],
+        json!(["指示語", "主語省略", "用語"])
+    );
+    assert_eq!(
+        &args[6..],
+        [
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--permission-mode",
+            "dontAsk",
+            "--setting-sources",
+            "user",
+            "--max-turns",
+            "4",
+            "--model",
+            "sonnet",
+        ]
+    );
+    let prompt = fixture.read("prompt");
+    assert!(prompt.contains("<original>\nこの関数を直しました。"));
+    assert!(prompt.contains("<quote>この関数</quote>"));
+    assert!(prompt.contains("<reply>関数名を補いました。</reply>"));
+    assert!(prompt.contains("<revised>\nparseDate を直しました。"));
+    assert_eq!(
+        Path::new(fixture.read("cwd").trim()),
+        fixture.dirs.data.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn drops_tags_outside_the_candidates() {
+    let fixture = Fixture::new(&tags_reply(json!(["候補の外", "主語省略"])));
+    assert_eq!(
+        fixture.cli.suggest_tags(&tag_request()).unwrap(),
+        ["主語省略"]
+    );
+}
+
+#[test]
+fn a_wrong_shape_timeout_or_missing_claude_is_an_error() {
+    for body in [
+        tags_reply(json!("指示語")),
+        "printf '%s\\n' '{\"structured_output\":{}}'".into(),
+        "printf '%s\\n' 'example'".into(),
+        "printf '%s\\n' '{\"is_error\":false}'".into(),
+    ] {
+        let fixture = Fixture::new(&body);
+        assert!(
+            matches!(
+                fixture.cli.suggest_tags(&tag_request()),
+                Err(BackendError::NoStructuredOutput)
+            ),
+            "{body}"
+        );
+    }
+
+    let slow = Fixture::new("sleep 30");
+    let mut req = tag_request();
+    req.timeout = Duration::from_millis(100);
+    assert!(matches!(
+        slow.cli.suggest_tags(&req),
+        Err(BackendError::Timeout)
+    ));
+
+    let missing = Fixture::new(OK);
+    fs::remove_file(missing.tmp.path().join("claude")).unwrap();
+    assert!(matches!(
+        missing.cli.suggest_tags(&tag_request()),
+        Err(BackendError::Io(_))
+    ));
 }

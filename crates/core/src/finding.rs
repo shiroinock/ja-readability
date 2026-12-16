@@ -198,6 +198,10 @@ pub struct Finding {
     pub rounds: Vec<Round>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 確定のときに Claude が出したタグの案(当たり外れの記録)。
+    /// 案が出なかった指摘と、古いファイルには無い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_tags: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,6 +237,7 @@ impl Finding {
             }],
             original,
             tags: Vec::new(),
+            suggested_tags: None,
             note: None,
             confirmed_at: None,
             applied_in: Vec::new(),

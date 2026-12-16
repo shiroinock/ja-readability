@@ -29,7 +29,7 @@ use crate::model::{Filters, Model, Row, STATUSES, absolute_time, project_name};
 use crate::{strings, watch};
 use annotate_view::{AnnotateView, BackToList, CancelRewrite, LeaveAction, OpenConfirmation};
 use checks_view::{CheckRunner, ChecksView};
-use confirm_view::{ConfirmEvent, ConfirmView};
+use confirm_view::{ConfirmEvent, ConfirmView, TagSuggester, claude_suggester};
 use rewriting::RewriteJob;
 
 pub fn window_size() -> Size<Pixels> {
@@ -113,6 +113,8 @@ pub struct FindingList {
     confirmation: Option<(Entity<ConfirmView>, Subscription)>,
     checks_page: Option<(Entity<ChecksView>, Subscription)>,
     check_runner: Option<CheckRunner>,
+    /// None ならタグの案を頼まない(見本と試験)。
+    tag_suggester: Option<TagSuggester>,
     backend: Option<Arc<dyn Backend>>,
     rewrites: HashMap<String, RewriteJob>,
     locally_saved: HashSet<String>,
@@ -136,6 +138,7 @@ impl FindingList {
                         });
                     }
                     view.stop_all_rewrites(cx);
+                    view.stop_suggestion(cx);
                     view.close_checks(cx);
                 })
                 .ok();
@@ -149,6 +152,7 @@ impl FindingList {
                 });
                 if may_close {
                     view.stop_all_rewrites(cx);
+                    view.stop_suggestion(cx);
                     view.close_checks(cx);
                 }
                 may_close
@@ -255,7 +259,8 @@ impl FindingList {
             }
             _ => Ok(Vec::new()),
         };
-        let page = cx.new(|cx| ConfirmView::new(finding, store, extra, window, cx));
+        let suggester = self.tag_suggester.clone();
+        let page = cx.new(|cx| ConfirmView::new(finding, store, extra, suggester, window, cx));
         let events = cx.subscribe_in(
             &page,
             window,
@@ -285,6 +290,12 @@ impl FindingList {
         self.confirmation = Some((page, events));
         self.message = None;
         cx.notify();
+    }
+
+    fn stop_suggestion(&mut self, cx: &mut Context<Self>) {
+        if let Some((page, _)) = &self.confirmation {
+            page.update(cx, |view, _| view.stop_suggestion());
+        }
     }
 
     fn open_checks(&mut self, cx: &mut Context<Self>) {
@@ -360,6 +371,7 @@ impl FindingList {
             }
         });
         Self {
+            tag_suggester: Some(claude_suggester(dirs.clone())),
             dirs: Some(dirs),
             inbox_state: strings::LOADING,
             _updates: Some(task),
@@ -410,6 +422,11 @@ impl FindingList {
         let id = finding.id.clone();
         let mut view = Self::example_detail(finding, false, window, cx);
         view.open_confirmation(&id, window, cx);
+        if let Some((page, _)) = &view.confirmation {
+            page.update(cx, |page, cx| {
+                page.show_sample_suggestion(vec!["指示語".into(), "主語省略".into()], cx)
+            });
+        }
         view
     }
 

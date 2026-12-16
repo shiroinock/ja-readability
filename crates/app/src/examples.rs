@@ -230,6 +230,203 @@ pub fn confirmation() -> Finding {
     finding
 }
 
+pub fn checks() -> crate::checks::Report {
+    use ja_readability_core::check::{Check, Hit, Outcome};
+    use ja_readability_core::matrix::{
+        CheckStatus, Example, ExampleSource, Failure, MatrixReport, RuleReport, Tally,
+    };
+    use ja_readability_core::rules::{Budget, Rule, Rules};
+    use serde_json::json;
+
+    let specifications = [
+        (
+            "矢印の箇条書きを文にする",
+            "- 日付 → 予定",
+            "予定の日付を入力します。",
+            json!({"kind":"builtin","name":"arrow-only-bullet"}),
+        ),
+        (
+            "一文を短くする",
+            "予定と場所を入力します。",
+            "予定を入力します。",
+            json!({"kind":"builtin","name":"sentence-length"}),
+        ),
+        (
+            "読点を適度に使う",
+            "日付、時刻、場所、名前、担当を選びます。",
+            "日付と時刻を選びます。",
+            json!({"kind":"builtin","name":"comma-count"}),
+        ),
+        (
+            "識別子をコードで囲む",
+            "parseDate を呼びます。",
+            "`parseDate` で Fallback を実行します。",
+            json!({"kind":"builtin","name":"english-outside-code"}),
+        ),
+        (
+            "文末の記号をそろえる",
+            "日付を保存する",
+            "日付を保存します。",
+            json!({"kind":"textlint","rule":"ja-technical-writing/ja-no-mixed-period"}),
+        ),
+        (
+            "日付の表記をそろえる",
+            "日附を入力します。",
+            "日付を入力します。",
+            json!({"kind":"textlint","rule":"prh"}),
+        ),
+        (
+            "対象の名前を示す",
+            "対象を表示します。",
+            "予定の時刻を表示します。",
+            json!({"kind":"llm"}),
+        ),
+        (
+            "手順の順番を明記する",
+            "保存と確認を行います。",
+            "予定を確認してから保存します。",
+            json!({"kind":"llm"}),
+        ),
+    ];
+    let rules: Vec<_> = specifications
+        .into_iter()
+        .enumerate()
+        .map(|(index, (title, bad, good, check))| Rule {
+            id: format!("R{:02}", index + 1),
+            title: title.into(),
+            instead: good.into(),
+            reason: "読み手が予定の扱いを確かめられます。".into(),
+            bad: bad.into(),
+            good: good.into(),
+            check: Some(check),
+            tags: Vec::new(),
+            pinned: false,
+            from: Vec::new(),
+            extra: Default::default(),
+        })
+        .collect();
+    let mut examples: Vec<_> = rules
+        .iter()
+        .flat_map(|rule| {
+            [(false, &rule.bad), (true, &rule.good)].map(|(good, text)| Example {
+                rule_id: rule.id.clone(),
+                good,
+                text: text.clone(),
+                finding: None,
+            })
+        })
+        .collect();
+    for (good, text) in [
+        (false, "formatDate で日付を表示します。"),
+        (true, "`formatDate` で日付を表示します。"),
+    ] {
+        examples.push(Example {
+            rule_id: "R04".into(),
+            good,
+            text: text.into(),
+            finding: Some(ExampleSource {
+                finding_id: "2026-01-01-0042".into(),
+                comment_id: "c1".into(),
+            }),
+        });
+    }
+    let start = examples[7].text.find("Fallback").unwrap();
+    let hit = Hit {
+        start,
+        end: start + "Fallback".len(),
+        message: "コードの外に英単語「Fallback」があります".into(),
+    };
+    let failures = vec![
+        Failure {
+            example: 7,
+            rule_id: "R04".into(),
+            check: "english-outside-code".into(),
+            hits: vec![hit.clone()],
+        },
+        Failure {
+            example: 2,
+            rule_id: "R02".into(),
+            check: "sentence-length".into(),
+            hits: vec![],
+        },
+    ];
+    let rows = rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            let (status, reason) = match index {
+                5 => (
+                    CheckStatus::Unavailable,
+                    Some("textlint が辞書 example.yml を読めません".to_owned()),
+                ),
+                6 | 7 => (
+                    CheckStatus::Unsupported,
+                    Some("LLM の判定は未対応です".to_owned()),
+                ),
+                _ => (CheckStatus::Checked, None),
+            };
+            let own_hit = index != 1;
+            let checked = status == CheckStatus::Checked;
+            let outcomes = examples
+                .iter()
+                .enumerate()
+                .map(|(example, item)| {
+                    if let Some(reason) = &reason {
+                        Outcome::Skipped(reason.clone())
+                    } else if index == 3 && example == 7 {
+                        Outcome::Hits(vec![hit.clone()])
+                    } else if !item.good && item.rule_id == rule.id && own_hit {
+                        Outcome::Hits(vec![Hit {
+                            start: 0,
+                            end: item.text.len(),
+                            message: "ルールに当てはまる例です".into(),
+                        }])
+                    } else {
+                        Outcome::Hits(Vec::new())
+                    }
+                })
+                .collect();
+            let finding = usize::from(index == 3);
+            RuleReport {
+                rule_id: rule.id.clone(),
+                check: Check::parse(rule.check.as_ref()).name().map(str::to_owned),
+                status,
+                reason,
+                outcomes,
+                own_bad_hit: checked.then_some(own_hit),
+                own_good_clean: Some(index != 3),
+                finding_bad: Tally {
+                    hits: finding,
+                    total: finding,
+                },
+                finding_good_false_positives: 0,
+                accuracy: Tally {
+                    hits: usize::from(checked && own_hit) + finding,
+                    total: usize::from(checked) + finding,
+                },
+            }
+        })
+        .collect();
+    crate::checks::Report {
+        rules: Rules {
+            version: 1,
+            budget: Budget {
+                max_rules: 20,
+                max_chars: 6000,
+                extra: Default::default(),
+            },
+            rules,
+            extra: Default::default(),
+        },
+        matrix: MatrixReport {
+            examples,
+            rules: rows,
+            failures,
+            skipped_finding_examples: 1,
+        },
+    }
+}
+
 #[cfg(test)]
 pub fn temporary_dirs(root: &std::path::Path) -> ja_readability_core::dirs::Dirs {
     ja_readability_core::dirs::Dirs {

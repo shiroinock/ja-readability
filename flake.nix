@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     lievre = {
-      url = "github:shiroinock/lievre/92fa117929b14ee9da2357f33fc9d9738302d5b5";
+      url = "github:shiroinock/lievre/7a6a06c8d19f6892ddfdd183a17ca3fcaae68ccd";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };

@@ -47,7 +47,7 @@ rustPlatform.buildRustPackage {
   };
   cargoLock = {
     lockFile = ./Cargo.lock;
-    outputHashes."lievre-gpui-0.0.0" = "sha256-qa2ZJ9TluZOCeWvxw8ebweqOeiP5w877aVKyXbTKNKM=";
+    outputHashes."lievre-gpui-0.0.0" = "sha256-OsmD1LNDK5S8/y6EizZHYO0NXbzJL+qQ5KsrH+/KBZ8=";
   };
   cargoBuildFlags = [ "--workspace" ];
   cargoTestFlags = [ "--workspace" ];

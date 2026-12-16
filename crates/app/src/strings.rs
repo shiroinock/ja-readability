@@ -20,6 +20,66 @@ pub const OPEN_WINDOW: &str = "指摘の一覧を開けません";
 pub const NO_RELOAD: &str = "読み込み前";
 pub const OPEN_FINDING_FAILED: &str = "指摘を開けません";
 pub const BACK_TO_LIST: &str = "一覧へ戻る";
+pub const OPEN_CHECKS: &str = "ルール検査";
+pub const CHECKS_TITLE: &str = "検査の結果";
+pub const CHECKS_RERUN: &str = "流し直す";
+pub const CHECKS_RUNNING: &str = "検査中…";
+pub const CHECKS_RULE: &str =
+    "良い例は、どのルールにも引っかからない。悪い例は、自分のルールに引っかかる。";
+pub const CHECKS_EMPTY: &str = "ルールがありません。jr rules init --from <ファイル> で作れます。";
+pub const CHECKS_FAILED: &str = "検査の結果を作れませんでした";
+pub const CHECKS_UNAVAILABLE: &str = "検査できず";
+pub const CHECKS_UNSUPPORTED: &str = "未対応";
+pub const CHECKS_WARNINGS: &str = "未対応/検査できず";
+pub const CHECKS_BUILTIN: &str = "機械";
+pub const CHECKS_TEXTLINT: &str = "textlint";
+pub const CHECKS_LLM: &str = "LLM";
+pub const CHECKS_COL_RULE: &str = "ルール";
+pub const CHECKS_COL_JUDGE: &str = "判定";
+pub const CHECKS_COL_BAD: &str = "自分の悪い例";
+pub const CHECKS_COL_GOOD: &str = "自分の良い例";
+pub const CHECKS_COL_FINDINGS: &str = "指摘の悪い例を当てた";
+pub const CHECKS_COL_FALSE_POSITIVES: &str = "良い例を誤って当てた";
+pub const CHECKS_COL_ACCURACY: &str = "精度";
+pub const CHECKS_HIT: &str = "○ 当たった";
+pub const CHECKS_MISSED: &str = "× 当たらない";
+pub const CHECKS_CLEAN: &str = "○ 無事";
+pub const CHECKS_FALSE_POSITIVE: &str = "× 引っかかった";
+pub const CHECKS_NO_FAILURES: &str = "落ちた例はありません";
+pub const CHECKS_NO_HIT: &str = "悪い例を検出できませんでした";
+pub const CHECKS_FIX: &str = "例やルールを見直してください。";
+
+pub fn checks_failed(count: usize) -> String {
+    format!("落ちた {count}")
+}
+pub fn checks_examples(count: usize) -> String {
+    format!("例 {count}")
+}
+pub fn checks_unavailable(count: usize) -> String {
+    format!("未対応/検査できず {count}")
+}
+pub fn checks_at(at: &str) -> String {
+    format!("実行 {at}")
+}
+pub fn checks_skipped(count: usize) -> String {
+    format!("試験から外した指摘の例 {count} 件")
+}
+pub fn checks_details(rule: &str) -> String {
+    format!("{rule} の詳細")
+}
+pub fn checks_example(rule: &str, good: bool, finding: Option<(&str, &str)>) -> String {
+    let kind = if good { "良い例" } else { "悪い例" };
+    match finding {
+        Some((finding, comment)) => format!("指摘の{kind}（{finding} / {comment}）"),
+        None => format!("{rule} の{kind}"),
+    }
+}
+pub fn checks_detector(rule: &str, check: &str) -> String {
+    format!("{rule} の検査（{check}）")
+}
+pub fn checks_hit(start: usize, end: usize, message: &str) -> String {
+    format!("{start}..{end} バイト　{message}")
+}
 pub const COMMENTS: &str = "コメント";
 pub const COMMENT_BODY: &str = "コメントの本文";
 pub const COMMENT_PLACEHOLDER: &str = "わかりにくい点や、補ってほしいことを書く";

@@ -103,12 +103,15 @@ pub struct ProposalSet {
 pub const SET_VERSION: u32 = 1;
 
 fn single_line(value: &str) -> bool {
-    !value.trim().is_empty() && value.trim() == value && !value.contains(['\r', '\n'])
+    !value.trim().is_empty() && value.trim() == value && !value.chars().any(char::is_control)
 }
 
 impl Proposal {
     /// ルールの一覧に照らして、当てられる形かを確かめる。
     pub fn check(&self, rules: &Rules) -> Result<(), String> {
+        if !single_line(&self.why) {
+            return Err("why が空か、改行・制御文字を含む".into());
+        }
         let exists = |id: &String| rules.rules.iter().any(|rule| rule.id == *id);
         let distinct = self.targets.iter().collect::<HashSet<_>>().len() == self.targets.len();
         if !distinct || !self.targets.iter().all(exists) {
@@ -160,11 +163,13 @@ impl Proposal {
 
     /// 固定(`pinned`)のルールを変える案か。
     pub fn touches_pinned(&self, rules: &Rules) -> bool {
-        matches!(self.op, Op::Merge | Op::Rewrite | Op::Remove)
-            && self
-                .targets
-                .iter()
-                .any(|id| rules.rules.iter().any(|rule| rule.id == *id && rule.pinned))
+        matches!(
+            self.op,
+            Op::Merge | Op::Rewrite | Op::Remove | Op::AddExample
+        ) && self
+            .targets
+            .iter()
+            .any(|id| rules.rules.iter().any(|rule| rule.id == *id && rule.pinned))
     }
 }
 
@@ -616,7 +621,16 @@ pub fn draft_all(
             })
             .collect();
         let finished = AtomicBool::new(false);
+        // 案を作る処理が panic しても、見張りの処理を止める。
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let results: Vec<_> = std::thread::scope(|scope| {
+            // 見張りは、この中の処理が終わる(panic を含む)と止まる。
+            let _done = Done(&finished);
             scope.spawn(|| {
                 while !finished.load(Ordering::Relaxed) {
                     if cancel.is_cancelled() {
@@ -643,7 +657,6 @@ pub fn draft_all(
                 .into_iter()
                 .map(|handle| handle.join().expect("案を作る処理が止まった"))
                 .collect();
-            finished.store(true, Ordering::Relaxed);
             results
         });
         out.extend(results);
@@ -769,6 +782,24 @@ mod tests {
         assert_eq!(merged.test_examples[1].bad, "- A → B");
         assert_eq!(merged.from, ["2026-01-01-0001", "2026-01-02-0002"]);
         assert_eq!(merged.tags, ["指示語", "体言止め"]);
+    }
+
+    #[test]
+    fn pinned_rules_take_no_examples_and_control_characters_are_refused() {
+        let rules = rules();
+        let error = apply(&rules, &[&proposal(Op::AddExample, &["R03"])])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("固定"), "{error}");
+        for edit in [
+            |p: &mut Proposal| p.why = "理由\n2. 偽の案".into(),
+            |p: &mut Proposal| p.rule.as_mut().unwrap().title = "見出し\u{1b}[2K".into(),
+            |p: &mut Proposal| p.rule.as_mut().unwrap().instead = "書く。\u{7}".into(),
+        ] {
+            let mut p = proposal(Op::Add, &[]);
+            edit(&mut p);
+            assert!(p.check(&rules).is_err());
+        }
     }
 
     #[test]

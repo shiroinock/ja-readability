@@ -243,23 +243,26 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 fn write_proposal(output: &mut impl Write, n: usize, proposal: &Proposal) -> Result<()> {
+    // 案の文字は LLM が作るので、制御文字で画面を書き換えられないよう、すべて escape して出す。
+    let show = |text: &str| text.escape_debug().to_string();
     write!(output, "{n}. {}", proposal.op.label())?;
     if !proposal.targets.is_empty() {
-        write!(output, " {}", proposal.targets.join("・"))?;
+        write!(output, " {}", show(&proposal.targets.join("・")))?;
     }
     if let Some(rule) = &proposal.rule {
-        write!(output, " 「{}」(検査 {})", rule.title, rule.check)?;
+        write!(output, " 「{}」(検査 {})", show(&rule.title), rule.check)?;
     }
-    writeln!(output, "  指摘 {}", proposal.from.join("・"))?;
-    writeln!(output, "   理由: {}", proposal.why)?;
+    writeln!(output, "  指摘 {}", show(&proposal.from.join("・")))?;
+    writeln!(output, "   理由: {}", show(&proposal.why))?;
     if let Some(rule) = &proposal.rule {
-        writeln!(output, "   代わりに: {}", rule.instead)?;
-        writeln!(output, "   悪い例: {}", rule.bad.escape_debug())?;
-        writeln!(output, "   良い例: {}", rule.good.escape_debug())?;
+        writeln!(output, "   代わりに: {}", show(&rule.instead))?;
+        writeln!(output, "   理由の一文: {}", show(&rule.reason))?;
+        writeln!(output, "   悪い例: {}", show(&rule.bad))?;
+        writeln!(output, "   良い例: {}", show(&rule.good))?;
     }
     if let Some(example) = &proposal.example {
-        writeln!(output, "   試験の悪い例: {}", example.bad.escape_debug())?;
-        writeln!(output, "   試験の良い例: {}", example.good.escape_debug())?;
+        writeln!(output, "   試験の悪い例: {}", show(&example.bad))?;
+        writeln!(output, "   試験の良い例: {}", show(&example.good))?;
     }
     Ok(())
 }

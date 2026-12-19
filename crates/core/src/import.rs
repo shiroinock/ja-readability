@@ -93,6 +93,9 @@ pub struct Proposal {
     /// この案が対象にするルールを作った(変えた)案の番号。整える段が入れる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<usize>,
+    /// 整える段が出した案か(指摘から作った案ではない)。整える段の案は、言い換え・まとめる前の例を残さない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refine: bool,
 }
 
 /// 案をファイルに出して、あとで採るときの入れ物。
@@ -351,14 +354,14 @@ fn apply_inner(rules: &Rules, picked: &[Pick<'_>], validate: bool) -> Result<Rul
             Op::Rewrite => {
                 let at = find(&next, &proposal.targets[0]).expect("check で確かめた");
                 let rule = &mut next.rules[at];
-                // 指摘から作った案(`from` がある)は、言い換える前の例を試験の例として残す。
-                // 整える段の案(`from` が無い)は残さない(ぶつかりを解くために変えた例が、試験で落ち続けるため)。
+                // 指摘から作った案は、言い換える前の例を試験の例として残す。
+                // 整える段の案(`refine`)は残さない(ぶつかりを解くために変えた例が、試験で落ち続けるため)。
                 let old = TestExample {
                     bad: rule.bad.clone(),
                     good: rule.good.clone(),
                 };
                 fill(rule, proposal.rule.as_ref().expect("check で確かめた"));
-                if !proposal.from.is_empty()
+                if !proposal.refine
                     && (old.bad != rule.bad || old.good != rule.good)
                     && !rule.test_examples.contains(&old)
                 {
@@ -403,7 +406,7 @@ fn apply_inner(rules: &Rules, picked: &[Pick<'_>], validate: bool) -> Result<Rul
                     &mut merged,
                     proposal.rule.as_ref().expect("check で確かめた"),
                 );
-                if !proposal.from.is_empty()
+                if !proposal.refine
                     && (old.bad != merged.bad || old.good != merged.good)
                     && !merged.test_examples.contains(&old)
                 {
@@ -419,7 +422,7 @@ fn apply_inner(rules: &Rules, picked: &[Pick<'_>], validate: bool) -> Result<Rul
                     union(&mut merged.tags, &other.tags);
                     // 元のルールの例は、試験の例として残す(整える段の案では、元の組は残さない)。
                     let mut examples = Vec::new();
-                    if !proposal.from.is_empty() {
+                    if !proposal.refine {
                         examples.push(TestExample {
                             bad: other.bad.clone(),
                             good: other.good.clone(),
@@ -861,6 +864,7 @@ mod tests {
             tags: vec!["体言止め".into()],
             id: None,
             needs: Vec::new(),
+            refine: false,
         }
     }
 
@@ -902,9 +906,9 @@ mod tests {
         // 言い換えても検査は変わらない。指摘から作った案は、前の例を試験に残す。
         assert_eq!(rule.check, Some(json!({"kind": "llm"})));
         assert_eq!(rule.test_examples[0].bad, "上記を直した。");
-        // 整える段の案(`from` が無い)は、前の例を残さない。
+        // 整える段の案(`refine`)は、前の例を残さない。
         let mut refined = proposal(Op::Rewrite, &["R01"]);
-        refined.from.clear();
+        refined.refine = true;
         let next = apply(&rules, &[&refined]).unwrap();
         assert!(next.rules[0].test_examples.is_empty());
         assert_eq!(rule.extra["note"], "手で書いた項目");

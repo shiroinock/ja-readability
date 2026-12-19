@@ -365,6 +365,7 @@ impl ClaudeCli {
             proposal.from.clear();
             proposal.tags.clear();
             proposal.id = None;
+            proposal.refine = true;
             used.extend(proposal.targets.iter().cloned());
             draft.proposals.push(proposal);
         }
@@ -431,6 +432,7 @@ mod tests {
             tags: Vec::new(),
             id: None,
             needs: Vec::new(),
+            refine: false,
         }
     }
 

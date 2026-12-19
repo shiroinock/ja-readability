@@ -435,13 +435,21 @@ fn adopt(
             );
         }
     }
+    let proposals: Vec<&Proposal> = numbers.iter().map(|&n| &set.proposals[n - 1]).collect();
+    let flags = import::pinned_flags(&rules, &proposals);
+    let pinned_numbers: std::collections::HashSet<usize> = numbers
+        .iter()
+        .zip(&flags)
+        .filter(|(_, flag)| **flag)
+        .map(|(n, _)| *n)
+        .collect();
     for n in reasons.keys() {
         ensure!(
             seen.contains(n),
             "--reason の案 {n} は、採る案に入っていません"
         );
         ensure!(
-            set.proposals[n - 1].touches_pinned(&rules),
+            pinned_numbers.contains(n),
             "--reason の案 {n} は固定のルールを変えないので、理由は要りません"
         );
     }
@@ -450,7 +458,7 @@ fn adopt(
     for &n in &numbers {
         let proposal = &set.proposals[n - 1];
         let reason = reasons.get(&n).map(String::as_str);
-        if proposal.touches_pinned(&rules) {
+        if pinned_numbers.contains(&n) {
             let Some(reason) = reason else {
                 bail!(
                     "案 {n} は固定のルールを変えます。理由を `--reason {n}=理由` で指定してください"
@@ -471,6 +479,15 @@ fn adopt(
         Some(import::open_pinned_log(dirs).context("rules/changes.jsonl を開けません")?)
     };
     let backup = next.replace_expecting(dirs, now, Some(rules.version))?;
+    // 画面の出力が途中で閉じても理由が残るよう、置き換えた直後に書く。
+    let log_result = log.as_ref().map(|log| {
+        import::write_pinned_log(log, next.version, now, &logged).with_context(|| {
+            "rules.json は更新しましたが、固定のルールを変えた理由を changes.jsonl に書けませんでした。手で追記してください"
+        })
+    });
+    if let Some(Err(error)) = log_result {
+        return Err(error);
+    }
     for &n in &numbers {
         write_proposal(output, n, &set.proposals[n - 1], &rules)?;
     }
@@ -484,10 +501,7 @@ fn adopt(
     if let Some(path) = backup {
         writeln!(output, "バックアップ: {}", path.display())?;
     }
-    if let Some(log) = &log {
-        import::write_pinned_log(log, next.version, now, &logged).with_context(|| {
-            "rules.json は更新しましたが、固定のルールを変えた理由を changes.jsonl に書けませんでした。手で追記してください"
-        })?;
+    if log.is_some() {
         writeln!(
             output,
             "固定のルールを変えた理由を {} に残した",

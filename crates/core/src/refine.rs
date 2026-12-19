@@ -19,7 +19,7 @@ use crate::claude_cli::{ClaudeCli, StructuredRequest};
 use crate::import::{Draft, Op, Pick, Proposal, apply_with, max_number, next_id_after};
 use crate::matrix::MatrixReport;
 use crate::proc::CancelHandle;
-use crate::prompt::escape;
+use crate::prompt::{escape, escape_attr};
 use crate::rules::{Rule, Rules, render_markdown};
 
 pub const REFINE_MODEL: &str = "sonnet";
@@ -217,10 +217,10 @@ impl RefineRequest {
             let _ = writeln!(
                 text,
                 "<rule id=\"{}\" pinned=\"{}\" changed=\"{}\" tags=\"{}\">\n<title>{}</title>\n<instead>{}</instead>\n<reason>{}</reason>\n<bad>{}</bad>\n<good>{}</good>\n</rule>",
-                escape(&rule.id),
+                escape_attr(&rule.id),
                 rule.pinned,
                 self.changed.contains(&rule.id),
-                escape(&rule.tags.join(",")),
+                escape_attr(&rule.tags.join(",")),
                 escape(&rule.title),
                 escape(&rule.instead),
                 escape(&rule.reason),
@@ -233,8 +233,8 @@ impl RefineRequest {
             let _ = writeln!(
                 text,
                 "<conflict rule=\"{}\" example_of=\"{}\">{}</conflict>",
-                escape(&conflict.rule),
-                escape(&conflict.example_of),
+                escape_attr(&conflict.rule),
+                escape_attr(&conflict.example_of),
                 escape(&conflict.text)
             );
         }
@@ -248,7 +248,7 @@ impl RefineRequest {
             "\n決まり\n\
              1. 案は 0〜{MAX_REFINE_PROPOSALS} 件。直すところが無ければ、proposals を空にする。\n\
              2. op は merge・rewrite・remove だけ。新しいルールは足さない。merge は 2 つ以上、rewrite・remove は 1 つの id を targets に入れる。rule は merge・rewrite で必須。\n\
-             3. merge は、`instead` が似ていて 1 つにしても意味が変わらないルールだけ。rewrite は、長さを詰める・`instead` を「〜する」の形にする・ぶつかりを解く、のときだけ。remove は、ほかのルールに完全に含まれるときだけ。\n\
+             3. merge は、`instead` が似ていて 1 つにしても意味が変わらず、検査の種類が同じ(どちらも llm、または同じ作り込みの検査)のルールだけ。rewrite は、長さを詰める・`instead` を「〜する」の形にする・ぶつかりを解く、のときだけ。remove は、ほかのルールに完全に含まれるときだけ。\n\
              4. ぶつかり(conflicts)は、rule の検査が example_of の良い例に当たったこと。どちらかの文か例を直して解く。\n\
              5. pinned=\"true\" のルールは変えない。ぶつかりの相手が固定のルールなら、固定でない方を直す。\n\
              6. rule の bad・good は、元のルールの例をそのまま使うか、短く直す(1 行、改行なし)。reason は一文。check は使わない(今の検査が残る)が、形のために `llm` と書く。\n\

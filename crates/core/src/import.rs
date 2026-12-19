@@ -243,6 +243,34 @@ fn fill(rule: &mut Rule, draft: &RuleDraft) {
     rule.good = draft.good.clone();
 }
 
+/// 案を順に当てたときの、それぞれの案が固定のルールを変えるか(途中でまとめて固定になったルールも数える)。
+/// 当てられなくなった案以降は false(`apply_with` が理由を言う)。
+pub fn pinned_flags(rules: &Rules, proposals: &[&Proposal]) -> Vec<bool> {
+    let mut cur = rules.clone();
+    let mut stopped = false;
+    proposals
+        .iter()
+        .map(|proposal| {
+            if stopped {
+                return false;
+            }
+            let flag = proposal.touches_pinned(&cur);
+            let pick = Pick {
+                proposal,
+                pinned_reason: Some("確かめ"),
+            };
+            match apply_with(&cur, &[pick]) {
+                Ok(mut next) => {
+                    next.version = cur.version;
+                    cur = next;
+                }
+                Err(_) => stopped = true,
+            }
+            flag
+        })
+        .collect()
+}
+
 /// 採る案。固定のルールを変える案は、理由(`pinned_reason`)が要る。
 #[derive(Clone, Copy, Debug)]
 pub struct Pick<'a> {
@@ -348,6 +376,13 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
                     .iter()
                     .map(|id| find(&next, id).expect("check で確かめた"))
                     .collect();
+                // まとめると、残るのは先頭のルールの検査だけになる。検査が違うルールは、検査を失うのでまとめない。
+                if positions
+                    .iter()
+                    .any(|&at| next.rules[at].check != next.rules[positions[0]].check)
+                {
+                    bail!("{label}を当てられません: 検査が違うルールはまとめられません");
+                }
                 let mut merged = next.rules[positions[0]].clone();
                 let old = TestExample {
                     bad: merged.bad.clone(),
@@ -876,7 +911,11 @@ mod tests {
 
     #[test]
     fn merge_keeps_the_first_id_position_and_the_old_examples_for_tests() {
-        let rules = rules();
+        let mixed = rules();
+        // まとめる元のルールは、検査の種類をそろえておく。
+        let mut rules = rules();
+        rules.rules[1].check = rules.rules[0].check.clone();
+        rules.rules[2].check = rules.rules[0].check.clone();
         let next = apply(&rules, &[&proposal(Op::Merge, &["R01", "R02"])]).unwrap();
         assert_eq!(
             next.rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
@@ -898,6 +937,25 @@ mod tests {
         assert!(pinned.rules[0].pinned);
         assert_eq!(merged.from, ["2026-01-01-0001", "2026-01-02-0002"]);
         assert_eq!(merged.tags, ["指示語", "体言止め"]);
+        // 検査が違うルールはまとめない(検査を失うため)。
+        let error = apply(&mixed, &[&proposal(Op::Merge, &["R01", "R02"])])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("検査が違う"), "{error}");
+    }
+
+    #[test]
+    fn pinned_flags_follow_a_merge_that_makes_a_rule_pinned() {
+        let mut rules = rules();
+        rules.rules[0].check = None;
+        // 先頭の R01 は固定でないが、固定の R03 とまとめると固定になり、あとの言い換えも固定を変える案になる。
+        let merge = proposal(Op::Merge, &["R01", "R03"]);
+        let rewrite = proposal(Op::Rewrite, &["R01"]);
+        let plain = proposal(Op::Rewrite, &["R02"]);
+        assert_eq!(
+            pinned_flags(&rules, &[&merge, &rewrite, &plain]),
+            [true, true, false]
+        );
     }
 
     #[test]

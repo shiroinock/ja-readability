@@ -285,7 +285,11 @@ fn write_proposal(
         write!(output, " {}", show(&proposal.targets.join("・")))?;
     }
     if let Some(rule) = &proposal.rule {
-        write!(output, " 「{}」(検査 {})", show(&rule.title), rule.check)?;
+        if matches!(proposal.op, import::Op::Merge | import::Op::Rewrite) {
+            write!(output, " 「{}」(検査は今のまま)", show(&rule.title))?;
+        } else {
+            write!(output, " 「{}」(検査 {})", show(&rule.title), rule.check)?;
+        }
     }
     writeln!(output, "  指摘 {}", show(&proposal.from.join("・")))?;
     if proposal.touches_pinned(rules) {

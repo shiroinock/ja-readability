@@ -319,6 +319,10 @@ impl ClaudeCli {
             serde_json::from_value(value).map_err(|_| BackendError::NoStructuredOutput)?;
         let mut draft = Draft::default();
         let mut used: HashSet<String> = HashSet::new();
+        // 上限を超えている状態を縮めるのが仕事なので、案を 1 件ずつ確かめるときは上限を外す。
+        let mut relaxed = req.after.clone();
+        relaxed.budget.max_rules = usize::MAX;
+        relaxed.budget.max_chars = usize::MAX;
         for value in reply.proposals {
             let Ok(mut proposal) = serde_json::from_value::<Proposal>(value) else {
                 draft.dropped.push("案の形を読めない".into());
@@ -342,7 +346,7 @@ impl ClaudeCli {
                 proposal: &proposal,
                 pinned_reason: Some("整える段の確かめ"),
             };
-            if let Err(error) = apply_with(&req.after, &[pick]) {
+            if let Err(error) = apply_with(&relaxed, &[pick]) {
                 draft.dropped.push(format!("当てられない案({error})"));
                 continue;
             }

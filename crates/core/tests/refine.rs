@@ -222,3 +222,24 @@ fn a_wrong_shape_timeout_or_missing_claude_is_an_error() {
             .is_empty()
     );
 }
+
+#[test]
+fn refinement_proposals_are_checked_without_the_budget_so_an_over_budget_set_can_shrink() {
+    // 上限 3 に対して 5 件。1 件ずつの整理では 4 件で、まだ上限を超える。
+    let mut rules = rules();
+    rules.budget.max_rules = 3;
+    for n in 4..=5 {
+        let mut rule = rules.rules[0].clone();
+        rule.id = format!("R{n:02}");
+        rules.rules.push(rule);
+    }
+    let fixture = Fixture::new(&reply(json!([
+        {"op": "remove", "targets": ["R04"], "why": "重なる"},
+        {"op": "remove", "targets": ["R05"], "why": "重なる"},
+    ])));
+    let draft = fixture
+        .cli()
+        .refine_proposals(&request(&rules), &HashMap::new())
+        .unwrap();
+    assert_eq!(draft.proposals.len(), 2, "{:?}", draft.dropped);
+}

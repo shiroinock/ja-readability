@@ -312,8 +312,19 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
             Op::Rewrite => {
                 let at = find(&next, &proposal.targets[0]).expect("check で確かめた");
                 let rule = &mut next.rules[at];
-                // 言い換える前の例は残さない(ぶつかりを解くために変えた例が、試験で落ち続けるため)。
+                // 指摘から作った案(`from` がある)は、言い換える前の例を試験の例として残す。
+                // 整える段の案(`from` が無い)は残さない(ぶつかりを解くために変えた例が、試験で落ち続けるため)。
+                let old = TestExample {
+                    bad: rule.bad.clone(),
+                    good: rule.good.clone(),
+                };
                 fill(rule, proposal.rule.as_ref().expect("check で確かめた"));
+                if !proposal.from.is_empty()
+                    && (old.bad != rule.bad || old.good != rule.good)
+                    && !rule.test_examples.contains(&old)
+                {
+                    rule.test_examples.push(old);
+                }
                 union(&mut rule.from, &proposal.from);
                 union(&mut rule.tags, &proposal.tags);
             }
@@ -338,10 +349,22 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
                     .map(|id| find(&next, id).expect("check で確かめた"))
                     .collect();
                 let mut merged = next.rules[positions[0]].clone();
+                let old = TestExample {
+                    bad: merged.bad.clone(),
+                    good: merged.good.clone(),
+                };
                 fill(
                     &mut merged,
                     proposal.rule.as_ref().expect("check で確かめた"),
                 );
+                if !proposal.from.is_empty()
+                    && (old.bad != merged.bad || old.good != merged.good)
+                    && !merged.test_examples.contains(&old)
+                {
+                    merged.test_examples.push(old);
+                }
+                // 固定のルールをまとめたら、まとめたルールも固定のままにする。
+                merged.pinned = positions.iter().any(|&at| next.rules[at].pinned);
                 union(&mut merged.from, &proposal.from);
                 union(&mut merged.tags, &proposal.tags);
                 for &at in &positions[1..] {
@@ -830,9 +853,14 @@ mod tests {
         );
         assert_eq!(rule.from, ["2026-01-01-0001", "2026-01-02-0002"]);
         assert_eq!(rule.tags, ["指示語", "体言止め"]);
-        // 言い換えても検査は変わらない。前の例は残さない。
+        // 言い換えても検査は変わらない。指摘から作った案は、前の例を試験に残す。
         assert_eq!(rule.check, Some(json!({"kind": "llm"})));
-        assert!(rule.test_examples.is_empty());
+        assert_eq!(rule.test_examples[0].bad, "上記を直した。");
+        // 整える段の案(`from` が無い)は、前の例を残さない。
+        let mut refined = proposal(Op::Rewrite, &["R01"]);
+        refined.from.clear();
+        let next = apply(&rules, &[&refined]).unwrap();
+        assert!(next.rules[0].test_examples.is_empty());
         assert_eq!(rule.extra["note"], "手で書いた項目");
     }
 
@@ -855,8 +883,19 @@ mod tests {
             ["R01", "R03"]
         );
         let merged = &next.rules[0];
-        // まとめた元のルールの例が、試験の例になる。
-        assert_eq!(merged.test_examples[0].bad, "- A → B");
+        // 残る方の前の例と、まとめた元のルールの例が、試験の例になる。
+        assert_eq!(merged.test_examples[0].bad, "上記を直した。");
+        assert_eq!(merged.test_examples[1].bad, "- A → B");
+        // 固定のルールをまとめたら、固定のままになる。
+        let pinned = apply_with(
+            &rules,
+            &[Pick {
+                proposal: &proposal(Op::Merge, &["R01", "R03"]),
+                pinned_reason: Some("言い換え"),
+            }],
+        )
+        .unwrap();
+        assert!(pinned.rules[0].pinned);
         assert_eq!(merged.from, ["2026-01-01-0001", "2026-01-02-0002"]);
         assert_eq!(merged.tags, ["指示語", "体言止め"]);
     }

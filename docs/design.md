@@ -157,6 +157,22 @@ claude -p --resume <transcript の写し> --fork-session --no-session-persistenc
 
 - 段 6 は 2 つに分ける:6-a は core と CLI(検査の枠・検査器・textlint・`jr rules test`)、6-b は画面(lievre に Table を足してから、検査の結果の表)。
 
+### LLM の判定(段 7 の続き。取り込みの PR-1)
+
+機械で判定できないルール(`check: {"kind":"llm"}`)を、`jr rules test --judge` と `core::judge` が判定する。
+
+- 呼び出し:タグの案と同じ形(元の会話を分岐しない・`--tools ""`・`--strict-mcp-config`・`--setting-sources user`・`--no-session-persistence`・JSON Schema)。モデルは Sonnet。
+- 1 回の呼び出しに、1 つのルールと本文を最大 20 件まとめて渡す(設計の当初は 1 本ずつ)。
+  例の試験は「良い例 × 全ルール」なので、1 本ずつだと呼び出しが LLM ルール × 例の数になる。
+  まとめる向きの誤差(ほかの本文に引きずられる)は、作り物の例で「まとめて」と「1 本ずつ」を比べて測った(PR の本文)。
+- 答えは本文ごとに `{violated, quotes, reason}`。位置は LLM に数えさせず、引用を本文から探してバイトの範囲に直す(見つからなければ本文全体)。
+- 控え:`$XDG_CACHE_HOME/ja-readability/judgements.json`。キーは「ルールの `title`・`instead`・`reason`・`bad`・`good`、モデル、プロンプトの版、本文」のハッシュ。
+- 失敗(起動できない・使用量の上限・時間切れ・形が違う)は、その本文の判定を「検査できず」にして、ほかの検査は続ける
+  (`jr rules test --judge` で `claude` を見つけられなければ、警告を出して、LLM のルールだけ「検査できず」にする)。
+  起動できない・使用量の上限・取り消しのとき、時間切れが 2 回続いたときは、残りの呼び出しもしない。失敗は控えない。
+- LLM のルールは、他のルールの悪い例を判定しない(結果を使わないため)。自分の悪い例と、すべての良い例だけを聞く。
+- `--setting-sources user` なので、project と local の hook は動かない(user の hook は動く)。
+
 ## 8. リポジトリの決まり
 
 - 公開のリポジトリなので、指摘・ルールの中身・会話の写し・非公開のリポジトリの名前と手元のパスは入れない。試験の例は作り物にする。

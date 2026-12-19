@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
 use clap::{Subcommand, ValueEnum};
+use ja_readability_core::claude_cli::ClaudeCli;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::export::{self, Applied, ImportAction, MarkdownAction};
-use ja_readability_core::matrix::{CheckStatus, MatrixReport};
+use ja_readability_core::finding::Findings;
+use ja_readability_core::judge::Judge;
+use ja_readability_core::matrix::{self, CheckStatus, MatrixReport};
 use ja_readability_core::rules::Rules;
 
 #[derive(Subcommand)]
@@ -25,6 +28,9 @@ pub enum Command {
     Test {
         #[arg(long, value_enum, default_value = "text")]
         format: TestFormat,
+        /// LLM のルールも判定する(claude を呼ぶ)。呼び出しの数を先に標準エラーに出す。
+        #[arg(long)]
+        judge: bool,
     },
     /// 差分を確認し、Claude Code の設定フォルダーにルールを書き出す。
     Export {
@@ -50,7 +56,7 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
     match command {
         Command::Init { from, force } => init(dirs, &from, force, Local::now(), &mut output),
         Command::Check => check(dirs, &mut output),
-        Command::Test { format } => test_examples(dirs, format, &mut output),
+        Command::Test { format, judge } => test_examples(dirs, format, judge, &mut output),
         Command::Export { claude_dir, yes } => {
             let default_dir = crate::claude_config_dir();
             let (dir, default_dir) = match claude_dir {
@@ -112,9 +118,38 @@ fn check(dirs: &Dirs, output: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn test_examples(dirs: &Dirs, format: TestFormat, output: &mut impl Write) -> Result<()> {
+fn test_examples(
+    dirs: &Dirs,
+    format: TestFormat,
+    judge: bool,
+    output: &mut impl Write,
+) -> Result<()> {
     let rules = load(dirs)?;
-    let report = crate::checks::evaluate(dirs, &rules, None)?;
+    let llm_inputs = matrix::llm_inputs(&rules, &Findings::new(dirs));
+    // LLM のルールが無ければ、claude を探さない。
+    let mut judge = if judge && !llm_inputs.is_empty() {
+        // claude を起動できなくても、ほかの検査は流す(llm のルールは「検査できず」になる)。
+        match ClaudeCli::from_dirs(dirs)
+            .map_err(anyhow::Error::from)
+            .and_then(|cli| Judge::new(cli, Some(dirs.cache.join("judgements.json"))))
+        {
+            Ok(judge) => {
+                let plan = judge.plan(&rules, &llm_inputs);
+                eprintln!(
+                    "jr: LLM の判定: claude を {} 回呼ぶ(本文 {} 件。控えにある {} 件は聞かない)",
+                    plan.calls, plan.pending, plan.cached
+                );
+                Some(judge)
+            }
+            Err(error) => {
+                eprintln!("jr: 警告: LLM の判定を流せません: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let report = crate::checks::evaluate(dirs, &rules, None, judge.as_mut())?;
     match format {
         TestFormat::Text => write_report(output, &report)?,
         TestFormat::Json => {

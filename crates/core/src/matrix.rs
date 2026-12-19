@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::check::{Check, Hit, Outcome};
 use crate::finding::{Comment, Findings, Status, resolve_quote};
-use crate::rules::Rules;
+use crate::rules::{Rule, Rules};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +52,7 @@ impl Tally {
 pub enum CheckStatus {
     Checked,
     Unchecked,
+    /// 古い報告を読むために残す。いまは作らない。
     Unsupported,
     Unavailable,
 }
@@ -86,7 +87,7 @@ pub struct Failure {
 pub fn run(
     rules: &Rules,
     findings: &Findings,
-    mut evaluate: impl FnMut(&Check, &str) -> Outcome,
+    mut evaluate: impl FnMut(&Rule, &Check, &str) -> Outcome,
 ) -> MatrixReport {
     let (examples, own_examples, skipped_finding_examples) = collect_examples(rules, findings);
     let mut report = MatrixReport {
@@ -99,10 +100,6 @@ pub fn run(
     for (rule, &(bad_index, good_index)) in rules.rules.iter().zip(&own_examples) {
         let check = Check::parse(rule.check.as_ref());
         let (status, reason) = match &check {
-            Check::Llm => (
-                CheckStatus::Unsupported,
-                Some("LLM の判定は未対応です".into()),
-            ),
             Check::Unchecked(reason) => (CheckStatus::Unchecked, Some(reason.clone())),
             _ => (CheckStatus::Checked, None),
         };
@@ -121,7 +118,7 @@ pub fn run(
         // textlint を止める理由があるときも、ルール自身の例は先に両方試す。
         let mut own_textlint = if matches!(check, Check::Textlint { .. }) {
             [bad_index, good_index]
-                .map(|index| Some(evaluate(&check, &report.examples[index].text)))
+                .map(|index| Some(evaluate(rule, &check, &report.examples[index].text)))
         } else {
             [None, None]
         };
@@ -133,6 +130,12 @@ pub fn run(
             }
         });
         for (index, example) in report.examples.iter().enumerate() {
+            // LLM の判定は、他のルールの悪い例を聞かない(結果を使わず、呼び出しが増えるだけ)。
+            if matches!(check, Check::Llm) && !example.good && example.rule_id != rule.id {
+                row.outcomes
+                    .push(Outcome::Skipped("他のルールの悪い例は判定しない".into()));
+                continue;
+            }
             let own = if index == bad_index {
                 own_textlint[0].take()
             } else if index == good_index {
@@ -141,11 +144,11 @@ pub fn run(
                 None
             };
             let outcome = own.unwrap_or_else(|| match (&check, &unavailable) {
-                (Check::Llm | Check::Unchecked(_), _) => {
+                (Check::Unchecked(_), _) => {
                     Outcome::Skipped(row.reason.clone().expect("未実行の理由"))
                 }
                 (Check::Textlint { .. }, Some(reason)) => Outcome::Skipped(reason.clone()),
-                _ => evaluate(&check, &example.text),
+                _ => evaluate(rule, &check, &example.text),
             });
             let outcome = match outcome {
                 Outcome::Unavailable(reason) => {
@@ -196,6 +199,24 @@ pub fn run(
         row.own_good_clean = good_clean[good_index];
     }
     report
+}
+
+/// LLM の判定に聞く本文: ルールごとに、自分の悪い例とすべての良い例。
+pub fn llm_inputs(rules: &Rules, findings: &Findings) -> Vec<(String, Vec<String>)> {
+    let (examples, _, _) = collect_examples(rules, findings);
+    rules
+        .rules
+        .iter()
+        .filter(|rule| matches!(Check::parse(rule.check.as_ref()), Check::Llm))
+        .map(|rule| {
+            let texts = examples
+                .iter()
+                .filter(|example| example.good || example.rule_id == rule.id)
+                .map(|example| example.text.clone())
+                .collect();
+            (rule.id.clone(), texts)
+        })
+        .collect()
 }
 
 fn collect_examples(
@@ -301,7 +322,7 @@ fn unique_match(text: &str, anchor: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check::Builtin;
+    use crate::check::{Builtin, Hit};
     use crate::config::ChecksConfig;
     use crate::finding::{Extra, Finding, Project, Quote, Range as FindingRange, Round, Source};
     use crate::rules::tests::{dirs, sample};
@@ -332,7 +353,8 @@ mod tests {
         unavailable.check = Some(json!({"kind":"textlint","rule":"prh"}));
         rules.rules.extend([llm, unavailable]);
         let mut textlint_calls = 0;
-        let report = run(&rules, &findings, |check, text| match check {
+        let mut llm_texts = Vec::new();
+        let report = run(&rules, &findings, |rule, check, text| match check {
             Check::Builtin(check) => {
                 Outcome::Hits(crate::checks::run(check, text, &ChecksConfig::default()))
             }
@@ -340,15 +362,36 @@ mod tests {
                 textlint_calls += 1;
                 Outcome::Unavailable("実行できない例".into())
             }
+            Check::Llm => {
+                llm_texts.push(text.to_owned());
+                // 自分の悪い例だけ当てる。
+                let hits = (text == rule.bad)
+                    .then(|| Hit {
+                        start: 0,
+                        end: text.len(),
+                        message: "例".into(),
+                    })
+                    .into_iter()
+                    .collect();
+                Outcome::Hits(hits)
+            }
             _ => panic!("未対応の検査が呼び出されました"),
         });
         assert_eq!(report.rules[0].own_bad_hit, Some(true));
         assert_eq!(report.rules[0].own_good_clean, Some(false));
         assert_eq!(report.rules[1].own_bad_hit, Some(false));
         assert_eq!(report.rules[1].own_good_clean, Some(false));
-        assert_eq!(report.rules[2].status, CheckStatus::Unsupported);
+        assert_eq!(report.rules[2].status, CheckStatus::Checked);
         assert_eq!(report.rules[3].status, CheckStatus::Unavailable);
         assert_eq!(textlint_calls, 2);
+        // LLM のルールは、自分の悪い例とすべての良い例だけを聞く(他のルールの悪い例は聞かない)。
+        assert_eq!(llm_texts.len(), 1 + 4);
+        assert_eq!(report.rules[2].own_bad_hit, Some(true));
+        assert!(matches!(report.rules[2].outcomes[2], Outcome::Skipped(_)));
+        assert_eq!(
+            llm_inputs(&rules, &findings),
+            vec![("R03".to_string(), llm_texts.clone())]
+        );
         assert_eq!(
             report.rules[3].outcomes,
             vec![Outcome::Skipped("実行できない例".into()); report.examples.len()]
@@ -385,7 +428,7 @@ mod tests {
         tested.check = Some(json!({"kind":"textlint","rule":"prh"}));
         rules.rules.push(tested);
         let mut calls = Vec::new();
-        let report = run(&rules, &findings, |_, text| {
+        let report = run(&rules, &findings, |_, _, text| {
             calls.push(text.to_owned());
             if text == "日付。" {
                 Outcome::Skipped("時間切れ".into())
@@ -459,7 +502,7 @@ mod tests {
         assert_eq!(collect_examples(&rules, &findings).0.len(), 2);
         finding.status = Status::Confirmed;
         findings.save(&finding).unwrap();
-        let report = run(&rules, &findings, |_, text| {
+        let report = run(&rules, &findings, |_, _, text| {
             Outcome::Hits(crate::checks::run(
                 &Builtin::ArrowOnlyBullet,
                 text,
@@ -484,7 +527,7 @@ mod tests {
         );
         finding.rounds.truncate(1);
         findings.save(&finding).unwrap();
-        let skipped = run(&rules, &findings, |_, text| {
+        let skipped = run(&rules, &findings, |_, _, text| {
             Outcome::Hits(crate::checks::run(
                 &Builtin::ArrowOnlyBullet,
                 text,

@@ -87,6 +87,12 @@ pub struct Proposal {
     /// 案のもとになった指摘のタグ(アプリが入れる)。
     #[serde(default)]
     pub tags: Vec<String>,
+    /// `add` が付ける id(整える段が入れる。無ければ当てるときに決める)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// この案が対象にするルールを作った(変えた)案の番号。整える段が入れる。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<usize>,
 }
 
 /// 案をファイルに出して、あとで採るときの入れ物。
@@ -98,6 +104,9 @@ pub struct ProposalSet {
     pub base_rules_version: u32,
     pub created_at: String,
     pub proposals: Vec<Proposal>,
+    /// 整える段(`jr rules refine`)を通したときの、機械の確かめの結果。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refined: Option<crate::refine::Refinement>,
 }
 
 pub const SET_VERSION: u32 = 1;
@@ -204,7 +213,7 @@ impl RuleDraft {
     }
 }
 
-fn max_number(rules: &Rules) -> u32 {
+pub(crate) fn max_number(rules: &Rules) -> u32 {
     rules
         .rules
         .iter()
@@ -214,7 +223,7 @@ fn max_number(rules: &Rules) -> u32 {
 }
 
 /// `floor` は、採り始める前の最大の番号。途中で落としたルールの番号を、あとの案で使い回さない。
-fn next_id(rules: &Rules, floor: u32) -> String {
+pub(crate) fn next_id_after(rules: &Rules, floor: u32) -> String {
     format!("R{:02}", max_number(rules).max(floor) + 1)
 }
 
@@ -234,25 +243,56 @@ fn fill(rule: &mut Rule, draft: &RuleDraft) {
     rule.good = draft.good.clone();
 }
 
+/// 採る案。固定のルールを変える案は、理由(`pinned_reason`)が要る。
+#[derive(Clone, Copy, Debug)]
+pub struct Pick<'a> {
+    pub proposal: &'a Proposal,
+    pub pinned_reason: Option<&'a str>,
+}
+
 /// 採った案を順に当てる。版を 1 つ上げ、`validate` を通ったときだけ返す。
-/// 固定のルールを変える案は、ここでは当てない(理由つきで採る手順は整える段の PR で足す)。
+/// 固定のルールを変える案は、ここでは当てない(`apply_with` で理由をつけて当てる)。
 pub fn apply(rules: &Rules, picked: &[&Proposal]) -> Result<Rules> {
+    let picks: Vec<Pick> = picked
+        .iter()
+        .map(|proposal| Pick {
+            proposal,
+            pinned_reason: None,
+        })
+        .collect();
+    apply_with(rules, &picks)
+}
+
+/// `apply` と同じ。固定のルールを変える案は、`pinned_reason` があるときだけ当てる。
+pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
     let floor = max_number(rules);
     let mut next = rules.clone();
-    for (index, proposal) in picked.iter().enumerate() {
+    for (index, pick) in picked.iter().enumerate() {
+        let proposal = pick.proposal;
         let label = format!("{} 件目の案({})", index + 1, proposal.op.label());
         if let Err(reason) = proposal.check(&next) {
             bail!("{label}を当てられません: {reason}");
         }
-        if proposal.touches_pinned(&next) {
-            bail!("{label}は固定のルールを変えるので、当てられません");
+        if proposal.touches_pinned(&next)
+            && pick
+                .pinned_reason
+                .is_none_or(|reason| reason.trim().is_empty())
+        {
+            bail!("{label}は固定のルールを変えるので、理由なしには当てられません");
         }
         let find = |next: &Rules, id: &str| next.rules.iter().position(|rule| rule.id == id);
         match proposal.op {
             Op::Add => {
                 let draft = proposal.rule.as_ref().expect("check で確かめた");
+                let id = match &proposal.id {
+                    Some(id) if next.rules.iter().any(|rule| rule.id == *id) => {
+                        bail!("{label}の id {id} はすでに使われています。案を作り直してください")
+                    }
+                    Some(id) => id.clone(),
+                    None => next_id_after(&next, floor),
+                };
                 let mut rule = Rule {
-                    id: next_id(&next, floor),
+                    id,
                     title: String::new(),
                     instead: String::new(),
                     reason: String::new(),
@@ -353,6 +393,36 @@ pub fn apply(rules: &Rules, picked: &[&Proposal]) -> Result<Rules> {
     next.version += 1;
     next.validate()?;
     Ok(next)
+}
+
+/// 固定のルールを変えて採った案と、その理由を `rules/changes.jsonl` に 1 行ずつ追記する。
+pub fn log_pinned_changes(
+    dirs: &crate::dirs::Dirs,
+    version: u32,
+    now: chrono::DateTime<chrono::Local>,
+    entries: &[(usize, &Proposal, &str)],
+) -> Result<()> {
+    use std::io::Write as _;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let path = dirs.rules().join("changes.jsonl");
+    std::fs::create_dir_all(dirs.rules())?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    for (number, proposal, reason) in entries {
+        let line = json!({
+            "version": version,
+            "at": now.to_rfc3339(),
+            "proposal": number,
+            "reason": reason,
+            "change": proposal,
+        });
+        writeln!(file, "{line}")?;
+    }
+    Ok(())
 }
 
 /// まだ取り込んでいない確定した指摘(新しい順)。書き出し(`applied_in`)の前でも、
@@ -583,9 +653,13 @@ impl ClaudeCli {
                     proposal.tags = req.tags.clone();
                     if let Err(reason) = proposal.check(rules) {
                         draft.dropped.push(reason);
-                    } else if proposal.touches_pinned(rules) {
-                        draft.dropped.push("固定のルールを変える案".into());
-                    } else if let Err(error) = apply(rules, &[&proposal]) {
+                    } else if let Err(error) = apply_with(
+                        rules,
+                        &[Pick {
+                            proposal: &proposal,
+                            pinned_reason: Some("確かめ"),
+                        }],
+                    ) {
                         // 単独でも当てられない案(ルールの数・長さの上限など)は、採る前に捨てる。
                         draft.dropped.push(format!("当てられない案({error})"));
                     } else if draft.proposals.len() >= MAX_PROPOSALS {
@@ -714,6 +788,8 @@ mod tests {
             why: "理由".into(),
             from: vec!["2026-01-02-0002".into()],
             tags: vec!["体言止め".into()],
+            id: None,
+            needs: Vec::new(),
         }
     }
 
@@ -803,6 +879,31 @@ mod tests {
     }
 
     #[test]
+    fn pinned_changes_need_a_reason_and_assigned_ids_are_used_or_refused() {
+        let rules = rules();
+        let p = proposal(Op::Rewrite, &["R03"]);
+        let blank = Pick {
+            proposal: &p,
+            pinned_reason: Some("  "),
+        };
+        assert!(apply_with(&rules, &[blank]).is_err());
+        let ok = Pick {
+            proposal: &p,
+            pinned_reason: Some("定着した語の書き方を言い換える"),
+        };
+        let next = apply_with(&rules, &[ok]).unwrap();
+        assert_eq!(next.rules[2].title, "新しい見出し");
+        assert!(next.rules[2].pinned);
+
+        let mut add = proposal(Op::Add, &[]);
+        add.id = Some("R07".into());
+        assert_eq!(apply(&rules, &[&add]).unwrap().rules[3].id, "R07");
+        add.id = Some("R01".into());
+        let error = apply(&rules, &[&add]).unwrap_err().to_string();
+        assert!(error.contains("すでに使われています"), "{error}");
+    }
+
+    #[test]
     fn remove_drops_the_rule() {
         let next = apply(&rules(), &[&proposal(Op::Remove, &["R02"])]).unwrap();
         assert_eq!(next.rules.len(), 2);
@@ -884,7 +985,7 @@ mod tests {
         let mut rules = rules();
         rules.rules[1].id = "R09".into();
         rules.rules[2].id = "memo".into();
-        assert_eq!(next_id(&rules, 0), "R10");
-        assert_eq!(next_id(&rules, 12), "R13");
+        assert_eq!(next_id_after(&rules, 0), "R10");
+        assert_eq!(next_id_after(&rules, 12), "R13");
     }
 }

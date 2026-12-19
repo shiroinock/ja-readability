@@ -217,7 +217,9 @@ fn drops_proposals_that_cannot_be_applied_and_keeps_the_rest() {
         .unwrap();
     assert_eq!(draft.proposals.len(), 3);
     assert_eq!(draft.dropped.len(), 7, "{:?}", draft.dropped);
-    assert!(draft.dropped.iter().any(|reason| reason.contains("固定")));
+    // 固定のルールを変える案は捨てず、採るときに理由を求める。
+    assert_eq!(draft.proposals[0].op, Op::Rewrite);
+    assert!(draft.proposals[0].touches_pinned(&rules));
     assert!(draft.dropped.iter().any(|reason| reason.contains("上限")));
 }
 

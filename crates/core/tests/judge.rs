@@ -288,3 +288,93 @@ fn a_cache_over_the_limit_keeps_this_runs_answers_in_memory_and_on_disk() {
     let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["entries"].as_object().unwrap().len(), 3);
 }
+
+#[test]
+fn an_answer_missing_fields_or_repeating_an_id_does_not_become_a_verdict() {
+    let fixture = Fixture::new(&reply(json!([
+        {"id": 1, "violated": true},
+        {"id": 2, "violated": false, "quotes": [], "reason": "例"},
+        {"id": 2, "violated": true, "quotes": [], "reason": "食い違う"},
+        {"id": 3, "violated": false, "quotes": [], "reason": "例"},
+    ])));
+    let rules = rules();
+    let mut judge = fixture.judge();
+    judge.prepare(&rules, &inputs());
+    let rule = &rules.rules[0];
+    assert!(matches!(
+        judge.outcome(rule, "上記を直した。"),
+        Outcome::Unavailable(_)
+    ));
+    assert!(matches!(
+        judge.outcome(rule, "parseDate を直した。"),
+        Outcome::Unavailable(_)
+    ));
+    assert_eq!(
+        judge.outcome(rule, "これは次で入れる。"),
+        Outcome::Hits(vec![])
+    );
+    assert_eq!(fixture.judge().plan(&rules, &inputs()).pending, 2);
+}
+
+#[test]
+fn the_batch_never_exceeds_the_limit() {
+    let fixture = Fixture::new(&answer());
+    let rules = rules();
+    let many: Vec<String> = (0..21).map(|index| format!("本文 {index}")).collect();
+    let inputs = vec![("R01".to_string(), many)];
+    let judge = Judge::new(fixture.cli(), None).unwrap().batch(100);
+    assert_eq!(judge.plan(&rules, &inputs).calls, 2);
+}
+
+#[test]
+fn an_over_limit_cache_still_answers_from_cached_entries_and_merges_with_another_run() {
+    let fixture = Fixture::new(&answer());
+    let rules = rules();
+    let rule = &rules.rules[0];
+    // 先に 1 本だけ控えを作る。
+    let mut first = fixture.judge();
+    first.prepare(&rules, &vec![("R01".into(), vec!["上記を直した。".into()])]);
+    // 控えを上限の超えに膨らませ、別の実行が書いた分も混ざっている状態にする。
+    let path = fixture.dirs.cache.join("judgements.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for index in 0..20_001 {
+        saved["entries"][format!("junk-{index}")] =
+            json!({"violated": false, "quotes": [], "reason": "古い"});
+    }
+    fs::write(&path, saved.to_string()).unwrap();
+    let mut second = fixture.judge();
+    second.prepare(&rules, &inputs());
+    // 控えにあった本文も、新しく聞いた本文も、結果が出る。
+    for text in texts() {
+        assert!(
+            matches!(second.outcome(rule, &text), Outcome::Hits(_)),
+            "{text}"
+        );
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["entries"].as_object().unwrap().len(), 3);
+
+    // 別の実行が書いた分を、あとから保存した実行が消さない。
+    let other = fixture.judge();
+    let mut late = fixture.judge();
+    let mut early = fixture.judge();
+    early.prepare(&rules, &vec![("R01".into(), vec!["別の本文。".into()])]);
+    late.prepare(
+        &rules,
+        &vec![("R01".into(), vec!["さらに別の本文。".into()])],
+    );
+    drop(other);
+    let merged = fixture.judge();
+    assert_eq!(
+        merged
+            .plan(
+                &rules,
+                &vec![(
+                    "R01".into(),
+                    vec!["別の本文。".into(), "さらに別の本文。".into()]
+                )]
+            )
+            .pending,
+        0
+    );
+}

@@ -168,7 +168,7 @@ claude -p --resume <transcript の写し> --fork-session --no-session-persistenc
 - 答えは本文ごとに `{violated, quotes, reason}`。位置は LLM に数えさせず、引用を本文から探してバイトの範囲に直す(見つからなければ本文全体)。
 - 控え:`$XDG_CACHE_HOME/ja-readability/judgements.json`。キーは「ルールの `title`・`instead`・`reason`・`bad`・`good`、モデル、プロンプトの版、本文」のハッシュ。
 - 失敗(起動できない・使用量の上限・時間切れ・形が違う)は、その本文の判定を「検査できず」にして、ほかの検査は続ける
-  (`jr rules test --judge` は、LLM のルールがあるのに `claude` を見つけられないときだけ、判定を始める前に止まる)。
+  (`jr rules test --judge` で `claude` を見つけられなければ、警告を出して、LLM のルールだけ「検査できず」にする)。
   起動できない・使用量の上限・取り消しのときは、残りの呼び出しもしない。失敗は控えない。
 - LLM のルールは、他のルールの悪い例を判定しない(結果を使わないため)。自分の悪い例と、すべての良い例だけを聞く。
 - `--setting-sources user` なので、project と local の hook は動かない(user の hook は動く)。

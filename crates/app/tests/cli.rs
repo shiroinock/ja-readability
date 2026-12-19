@@ -460,12 +460,14 @@ fn rules_test_judge_asks_claude_once_and_reuses_the_saved_answers() {
     let mut missing = env.jr();
     missing
         .env("PATH", env.path("empty"))
-        .args(["rules", "test", "--judge"]);
+        .args(["rules", "test", "--judge", "--format", "json"]);
     let missing = missing.output().unwrap();
-    assert!(!missing.status.success());
+    assert_eq!(missing.status.code(), Some(0), "{missing:?}");
     assert!(
-        String::from_utf8(missing.stderr)
+        String::from_utf8(missing.stderr.clone())
             .unwrap()
-            .contains("claude")
+            .contains("警告")
     );
+    let result: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(result["rules"][0]["status"], "unavailable");
 }

@@ -406,11 +406,14 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
                     let other = &next.rules[at];
                     union(&mut merged.from, &other.from);
                     union(&mut merged.tags, &other.tags);
-                    // 元のルールの例は、試験の例として残す。
-                    let mut examples = vec![TestExample {
-                        bad: other.bad.clone(),
-                        good: other.good.clone(),
-                    }];
+                    // 元のルールの例は、試験の例として残す(整える段の案では、元の組は残さない)。
+                    let mut examples = Vec::new();
+                    if !proposal.from.is_empty() {
+                        examples.push(TestExample {
+                            bad: other.bad.clone(),
+                            good: other.good.clone(),
+                        });
+                    }
                     examples.extend(other.test_examples.clone());
                     for example in examples {
                         if !merged.test_examples.contains(&example) {
@@ -711,6 +714,9 @@ impl ClaudeCli {
                 Ok(mut proposal) => {
                     proposal.from = vec![req.finding_id.clone()];
                     proposal.tags = req.tags.clone();
+                    // `id` と `needs` は整える段が決める。LLM の答えは使わない。
+                    proposal.id = None;
+                    proposal.needs.clear();
                     if let Err(reason) = proposal.check(rules) {
                         draft.dropped.push(reason);
                     } else if let Err(error) = apply_with(

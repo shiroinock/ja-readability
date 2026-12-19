@@ -77,7 +77,7 @@ pub struct Simulation {
     pub changed_by: HashMap<String, Vec<usize>>,
 }
 
-/// 案を、落とす案と当てられない案を除いて順に当て、案を当てたルールを作る。
+/// 案を順に当て(落とす案も、すべて採った状態として当てる)、案を当てたルールを作る。当てられない案は経過に書いて飛ばす。
 /// 固定のルールを変える案も、見せるために当てる(採るときに理由が要る)。
 pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
     let mut after = rules.clone();

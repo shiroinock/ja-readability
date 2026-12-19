@@ -1165,3 +1165,63 @@ fn adopt_checks_that_the_reason_log_is_writable_before_replacing_rules() {
     assert_eq!(rules["version"], 1);
     assert_eq!(rules["rules"][0]["title"], "カタカナ語は訳さない");
 }
+
+#[test]
+fn adopt_all_follows_pinned_status_through_an_earlier_merge() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+             "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。"},
+            {"id":"R02","title":"カタカナ語は訳さない","instead":"定着した語はカタカナで書く。",
+             "reason":"訳すと読み手が戸惑う。","bad":"種を決める。","good":"シードを決める。","pinned":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let draft = |title: &str| {
+        json!({"title": title, "instead": "動詞で書く。", "reason": "名詞だけでは分からない。",
+               "bad": "- 日付の修正", "good": "- 日付を直した。", "check": "llm"})
+    };
+    let set = env.path("p.json");
+    fs::write(
+        &set,
+        json!({"version": 1, "baseRulesVersion": 1, "createdAt": "2026-01-01T00:00:00+09:00",
+        "proposals": [
+            {"op": "merge", "targets": ["R01", "R02"], "rule": draft("まとめた"), "why": "重なる",
+             "from": ["2026-01-02-0002"], "tags": []},
+            {"op": "rewrite", "targets": ["R01"], "rule": draft("言い換えた"), "why": "短く",
+             "from": [], "tags": [], "needs": [1]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // 案 1 の理由があっても、まとめて固定になった R01 を変える案 2 は、理由が無いので `--all` で採らない。
+    let adopted = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&set)
+        .args(["--all", "--reason", "1=重なるため"])
+        .output()
+        .unwrap();
+    assert_eq!(adopted.status.code(), Some(0), "{adopted:?}");
+    assert!(String::from_utf8_lossy(&adopted.stderr).contains("案 [2]"));
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(rules["rules"][0]["title"], "まとめた");
+    assert_eq!(rules["rules"][0]["pinned"], true);
+}

@@ -246,8 +246,10 @@ fn draft(
     json.push(b'\n');
     import::write_json_atomic(out, &json)
         .with_context(|| format!("{} に書けません", out.display()))?;
+    let proposals: Vec<&Proposal> = set.proposals.iter().collect();
+    let flags = import::pinned_flags(&rules, &proposals);
     for (index, proposal) in set.proposals.iter().enumerate() {
-        write_proposal(output, index + 1, proposal, &rules)?;
+        write_proposal(output, index + 1, proposal, flags[index])?;
     }
     writeln!(
         output,
@@ -276,7 +278,7 @@ fn write_proposal(
     output: &mut impl Write,
     n: usize,
     proposal: &Proposal,
-    rules: &Rules,
+    pinned: bool,
 ) -> Result<()> {
     // 案の文字は LLM が作るので、制御文字で画面を書き換えられないよう、すべて escape して出す。
     let show = |text: &str| text.escape_debug().to_string();
@@ -292,7 +294,7 @@ fn write_proposal(
         }
     }
     writeln!(output, "  指摘 {}", show(&proposal.from.join("・")))?;
-    if proposal.touches_pinned(rules) {
+    if pinned {
         writeln!(
             output,
             "   ※固定のルールを変える案です。採るには `--reason {n}=理由` が要ります"
@@ -372,30 +374,33 @@ fn adopt(
     let reasons = parse_reasons(reasons, set.proposals.len())?;
     let mut numbers: Vec<usize> = if all {
         // 落とす案と、理由の無い固定のルールを変える案は、番号で選んだときだけ採る。
-        let (held, rest): (Vec<_>, Vec<_>) = (1..=set.proposals.len()).partition(|n| {
-            let proposal = &set.proposals[n - 1];
-            proposal.op == import::Op::Remove
-                || (proposal.touches_pinned(&rules) && !reasons.contains_key(n))
-        });
-        // 採らない案を前提にする案も、採らない。
-        let mut held = held;
-        let mut rest = rest;
+        // 採らない案があると、あとの案の「固定か」も、前提の案も変わるので、動かなくなるまで繰り返す。
+        let mut held: Vec<usize> = (1..=set.proposals.len())
+            .filter(|n| set.proposals[n - 1].op == import::Op::Remove)
+            .collect();
+        let mut rest: Vec<usize> = (1..=set.proposals.len())
+            .filter(|n| !held.contains(n))
+            .collect();
         loop {
-            let dependent: Vec<usize> = rest
+            let proposals: Vec<&Proposal> = rest.iter().map(|n| &set.proposals[n - 1]).collect();
+            let flags = import::pinned_flags(&rules, &proposals);
+            let next: Vec<usize> = rest
                 .iter()
-                .copied()
-                .filter(|n| {
-                    set.proposals[n - 1]
-                        .needs
-                        .iter()
-                        .any(|need| held.contains(need))
+                .zip(&flags)
+                .filter(|(n, flag)| {
+                    (**flag && !reasons.contains_key(*n))
+                        || set.proposals[**n - 1]
+                            .needs
+                            .iter()
+                            .any(|need| held.contains(need))
                 })
+                .map(|(n, _)| *n)
                 .collect();
-            if dependent.is_empty() {
+            if next.is_empty() {
                 break;
             }
-            rest.retain(|n| !dependent.contains(n));
-            held.extend(dependent);
+            rest.retain(|n| !next.contains(n));
+            held.extend(next);
         }
         held.sort_unstable();
         if !held.is_empty() {
@@ -486,10 +491,21 @@ fn adopt(
         })
     });
     if let Some(Err(error)) = log_result {
+        if let Some(path) = &backup {
+            eprintln!("jr: バックアップ: {}", path.display());
+        }
+        for (n, _, reason) in &logged {
+            eprintln!("jr: 追記する理由: 案 {n} = {}", reason.escape_debug());
+        }
         return Err(error);
     }
     for &n in &numbers {
-        write_proposal(output, n, &set.proposals[n - 1], &rules)?;
+        write_proposal(
+            output,
+            n,
+            &set.proposals[n - 1],
+            pinned_numbers.contains(&n),
+        )?;
     }
     writeln!(
         output,
@@ -677,8 +693,10 @@ fn refine(
     for note in &refinement.notes {
         writeln!(output, "経過: {}", note.escape_debug())?;
     }
+    let proposals: Vec<&Proposal> = refined.proposals.iter().collect();
+    let flags = import::pinned_flags(&rules, &proposals);
     for (index, proposal) in refined.proposals.iter().enumerate().skip(existing) {
-        write_proposal(output, index + 1, proposal, &rules)?;
+        write_proposal(output, index + 1, proposal, flags[index])?;
     }
     writeln!(
         output,

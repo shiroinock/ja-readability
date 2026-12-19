@@ -849,6 +849,37 @@ fn refine_finds_conflicts_adds_refinements_and_adopt_respects_needs_and_pinned_r
     assert_eq!(set["proposals"][1]["id"], "R04");
     assert_eq!(set["refined"]["usage"]["rules"], 4);
     assert!(!set["refined"]["judged"].as_bool().unwrap());
+    // 入力の案のファイルは、出力に指定できない。
+    let overwrite = env
+        .jr()
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--no-llm")
+        .arg("--out")
+        .arg(&proposals)
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+    assert!(String::from_utf8_lossy(&overwrite.stderr).contains("元の案が上書きされます"));
+    // claude が無くても、機械の確かめは結果に残る。
+    let no_claude = env
+        .jr()
+        .env("PATH", env.path("empty"))
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--out")
+        .arg(env.path("no-claude.json"))
+        .output()
+        .unwrap();
+    assert_eq!(no_claude.status.code(), Some(0), "{no_claude:?}");
+    let kept: Value =
+        serde_json::from_slice(&fs::read(env.path("no-claude.json")).unwrap()).unwrap();
+    assert!(
+        kept["refined"]["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("整える案を作れなかった")
+    );
     // 整えたものを、もう一度は整えない。
     assert!(
         !env.jr()

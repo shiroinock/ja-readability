@@ -82,7 +82,12 @@ fn reply(proposals: Value) -> String {
 }
 
 fn request(rules: &Rules) -> RefineRequest {
-    RefineRequest::new(rules, &HashMap::from([("R02".to_string(), 1)]), &[], &[])
+    RefineRequest::new(
+        rules,
+        &HashMap::from([("R02".to_string(), vec![1])]),
+        &[],
+        &[],
+    )
 }
 
 #[test]
@@ -91,12 +96,12 @@ fn refines_with_a_fresh_toolless_call_and_records_the_needed_proposals() {
         {"op": "merge", "targets": ["R01", "R02"], "rule": rule_draft(), "why": "同じ内容"}
     ])));
     let rules = rules();
-    let changed = HashMap::from([("R02".to_string(), 2)]);
+    let changed = HashMap::from([("R02".to_string(), vec![2, 3])]);
     let request = RefineRequest::new(&rules, &changed, &[], &["R01.instead が長い".into()]);
     let draft = fixture.cli().refine_proposals(&request, &changed).unwrap();
     assert_eq!(draft.proposals.len(), 1);
     assert_eq!(draft.proposals[0].op, Op::Merge);
-    assert_eq!(draft.proposals[0].needs, [2]);
+    assert_eq!(draft.proposals[0].needs, [2, 3]);
 
     let args: Vec<String> = fixture
         .read("args")

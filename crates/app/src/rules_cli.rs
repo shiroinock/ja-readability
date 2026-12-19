@@ -411,6 +411,16 @@ fn adopt(
             );
         }
     }
+    for n in reasons.keys() {
+        ensure!(
+            seen.contains(n),
+            "--reason の案 {n} は、採る案に入っていません"
+        );
+        ensure!(
+            set.proposals[n - 1].touches_pinned(&rules),
+            "--reason の案 {n} は固定のルールを変えないので、理由は要りません"
+        );
+    }
     let mut picks = Vec::new();
     let mut logged = Vec::new();
     for &n in &numbers {
@@ -482,6 +492,10 @@ fn refine(
         "--out に rules.json は指定できません(別のファイルを指定してください)"
     );
     ensure!(
+        !same_file(out, file),
+        "--out に入力の案のファイルは指定できません(元の案が上書きされます)"
+    );
+    ensure!(
         set.refined.is_none(),
         "この案はすでに整えてあります(`draft` の案から整えてください)"
     );
@@ -513,8 +527,20 @@ fn refine(
     let mut refinement = r::refinement(&sim.after, &report, judge_state.is_some(), Vec::new());
     let mut proposals = sim.proposals.clone();
     let existing = proposals.len();
-    if !no_llm {
-        let cli = ClaudeCli::from_dirs(dirs).context("claude を起動できません")?;
+    let cli = if no_llm {
+        None
+    } else {
+        match ClaudeCli::from_dirs(dirs) {
+            Ok(cli) => Some(cli),
+            Err(error) => {
+                // 機械の確かめは、claude が無くても結果に残す。
+                eprintln!("jr: 整える案を作れなかった: {error}");
+                notes.push(format!("整える案を作れなかった({error})"));
+                None
+            }
+        }
+    };
+    if let Some(cli) = cli {
         eprintln!("jr: 整える案: claude を 1 回呼ぶ");
         let request = r::RefineRequest::new(
             &sim.after,

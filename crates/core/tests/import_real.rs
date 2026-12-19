@@ -236,12 +236,12 @@ fn real_claude_refines_and_hooks_do_not_run() {
     let cli = ClaudeCli::from_dirs(&dirs).unwrap();
     let request = RefineRequest::new(
         &rules,
-        &HashMap::from([("R04".to_string(), 1)]),
+        &HashMap::from([("R04".to_string(), vec![1])]),
         &conflicts,
         &[],
     );
     let draft = cli
-        .refine_proposals(&request, &HashMap::from([("R04".to_string(), 1)]))
+        .refine_proposals(&request, &HashMap::from([("R04".to_string(), vec![1])]))
         .expect("整える案を作れる");
     println!(
         "整える案 {} 件、捨てた {:?}",

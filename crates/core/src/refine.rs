@@ -73,8 +73,8 @@ pub struct Simulation {
     pub proposals: Vec<Proposal>,
     /// 案を当てられなかったときなどの経過。
     pub notes: Vec<String>,
-    /// ルールの id → そのルールを作った(変えた)最後の案の番号(1 から)。
-    pub changed_by: HashMap<String, usize>,
+    /// ルールの id → そのルールを作った(変えた)案の番号(1 から。複数あれば、すべて)。
+    pub changed_by: HashMap<String, Vec<usize>>,
 }
 
 /// 案を、落とす案と当てられない案を除いて順に当て、案を当てたルールを作る。
@@ -83,19 +83,16 @@ pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
     let mut after = rules.clone();
     let mut out = Vec::with_capacity(proposals.len());
     let mut notes = Vec::new();
-    let mut changed_by = HashMap::new();
+    let mut changed_by: HashMap<String, Vec<usize>> = HashMap::new();
+    // 落としたルールの番号を、あとの `add` が使い回さないよう、いちばん大きい番号を覚えておく。
+    let mut top = max_number(rules);
     for (index, proposal) in proposals.iter().enumerate() {
         let n = index + 1;
         let mut proposal = proposal.clone();
-        if proposal.op == Op::Remove {
-            notes.push(format!(
-                "案 {n}(落とす)は、採ったときだけ当たるので、ここでは当てない"
-            ));
-            out.push(proposal);
-            continue;
-        }
         if proposal.op == Op::Add && proposal.id.is_none() {
-            proposal.id = Some(next_id_after(&after, max_number(&after)));
+            let id = next_id_after(&after, top);
+            top = top.max(id[1..].parse().unwrap_or(top));
+            proposal.id = Some(id);
         }
         let pick = Pick {
             proposal: &proposal,
@@ -107,7 +104,7 @@ pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
                 for rule in &next.rules {
                     let before = after.rules.iter().find(|old| old.id == rule.id);
                     if before != Some(rule) {
-                        changed_by.insert(rule.id.clone(), n);
+                        changed_by.entry(rule.id.clone()).or_default().push(n);
                     }
                 }
                 after = next;
@@ -185,7 +182,7 @@ pub struct RefineRequest {
 impl RefineRequest {
     pub fn new(
         after: &Rules,
-        changed: &HashMap<String, usize>,
+        changed: &HashMap<String, Vec<usize>>,
         conflicts: &[Conflict],
         warnings: &[String],
     ) -> Self {
@@ -304,7 +301,7 @@ impl ClaudeCli {
     pub fn refine_proposals(
         &self,
         req: &RefineRequest,
-        changed_by: &HashMap<String, usize>,
+        changed_by: &HashMap<String, Vec<usize>>,
     ) -> Result<Draft, BackendError> {
         let schema = schema();
         let value = self.structured(StructuredRequest {
@@ -353,11 +350,17 @@ impl ClaudeCli {
             let mut needs: Vec<usize> = proposal
                 .targets
                 .iter()
-                .filter_map(|id| changed_by.get(id).copied())
+                .filter_map(|id| changed_by.get(id))
+                .flatten()
+                .copied()
                 .collect();
             needs.sort_unstable();
             needs.dedup();
             proposal.needs = needs;
+            // LLM の答えの `from`・`tags`・`id` は使わない(取り込み済みの判定に混ざらないように)。
+            proposal.from.clear();
+            proposal.tags.clear();
+            proposal.id = None;
             used.extend(proposal.targets.iter().cloned());
             draft.proposals.push(proposal);
         }
@@ -440,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn simulate_assigns_stable_ids_skips_removals_and_notes_failures() {
+    fn simulate_assigns_stable_ids_applies_removals_and_notes_failures() {
         let rules = rules();
         let mut remove = add("x");
         remove.op = Op::Remove;
@@ -457,13 +460,14 @@ mod tests {
                 .iter()
                 .map(|r| r.id.as_str())
                 .collect::<Vec<_>>(),
-            ["R01", "R02", "R03", "R04", "R05"]
+            ["R01", "R03", "R04", "R05"]
         );
         assert_eq!(sim.proposals[0].id.as_deref(), Some("R04"));
+        // 落としたルールの番号も、あとの add は使い回さない。
         assert_eq!(sim.proposals[3].id.as_deref(), Some("R05"));
-        assert_eq!(sim.changed_by["R04"], 1);
-        assert_eq!(sim.changed_by["R05"], 4);
-        assert_eq!(sim.notes.len(), 2, "{:?}", sim.notes);
+        assert_eq!(sim.changed_by["R04"], [1]);
+        assert_eq!(sim.changed_by["R05"], [4]);
+        assert_eq!(sim.notes.len(), 1, "{:?}", sim.notes);
     }
 
     #[test]

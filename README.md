@@ -93,7 +93,12 @@ jr rules export
 | 作り込み | `{"kind":"builtin","name":"comma-count","options":{"max":3}}` |
 | 作り込み | `{"kind":"builtin","name":"english-outside-code","options":{"allow":["parseDate"],"allow_acronyms":true}}` |
 | textlint | `{"kind":"textlint","rule":"ja-technical-writing/sentence-length","options":{"max":80}}` |
-| LLM | `{"kind":"llm"}`（未対応） |
+| LLM | `{"kind":"llm"}`（`jr rules test --judge` で判定） |
+
+`llm` のルールは、`jr rules test --judge` を付けたときだけ、`claude` を呼んで判定します
+（呼ぶ回数を先に標準エラーに出します）。ルール 1 つにつき、本文を最大 20 件まとめて 1 回で聞き、
+答えは `$XDG_CACHE_HOME/ja-readability/judgements.json` に控えます。ルールの文やモデルが同じなら聞き直しません。
+`--judge` が無いとき、判定できない `llm` のルールは「検査できず」と表に出ます。
 
 英単語の検査では、`config.toml` の共通の許可リストも使います。
 

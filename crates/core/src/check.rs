@@ -146,7 +146,8 @@ pub fn run(check: &Check, text: &str, ctx: &Context<'_>) -> Outcome {
     match check {
         Check::Builtin(check) => Outcome::Hits(crate::checks::run(check, text, ctx.config)),
         Check::Textlint { rule, options } => crate::textlint::run(rule, options, text, ctx),
-        Check::Llm => Outcome::Skipped("LLM の判定は未対応です".into()),
+        // ルールが要るので、`judge::Judge` を使う呼び出し側が処理する。
+        Check::Llm => Outcome::Skipped("LLM の判定を流していません".into()),
         Check::Unchecked(reason) => Outcome::Skipped(reason.clone()),
     }
 }

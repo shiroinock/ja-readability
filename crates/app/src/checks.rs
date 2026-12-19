@@ -1,8 +1,9 @@
 use anyhow::Result;
-use ja_readability_core::check::{self, TEXTLINT_TIMEOUT};
+use ja_readability_core::check::{self, Check, TEXTLINT_TIMEOUT};
 use ja_readability_core::config::Config;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::finding::Findings;
+use ja_readability_core::judge::Judge;
 use ja_readability_core::matrix::{self, MatrixReport};
 use ja_readability_core::proc::{CancelHandle, Runner};
 use ja_readability_core::rules::Rules;
@@ -16,7 +17,7 @@ pub(crate) fn load(dirs: &Dirs, cancel: &CancelHandle) -> Result<Option<Report>>
     let Some(rules) = Rules::load(dirs)? else {
         return Ok(None);
     };
-    let matrix = evaluate(dirs, &rules, Some(cancel))?;
+    let matrix = evaluate(dirs, &rules, Some(cancel), None)?;
     Ok(Some(Report { rules, matrix }))
 }
 
@@ -24,6 +25,7 @@ pub(crate) fn evaluate(
     dirs: &Dirs,
     rules: &Rules,
     cancel: Option<&CancelHandle>,
+    judge: Option<&mut Judge>,
 ) -> Result<MatrixReport> {
     rules.validate()?;
     let config = Config::load(dirs)?;
@@ -44,7 +46,15 @@ pub(crate) fn evaluate(
         timeout: TEXTLINT_TIMEOUT,
         cancel,
     };
-    Ok(matrix::run(rules, &Findings::new(dirs), |check, text| {
-        check::run(check, text, &context)
+    let findings = Findings::new(dirs);
+    let mut judge = judge;
+    if let Some(judge) = judge.as_deref_mut() {
+        judge.prepare(rules, &matrix::llm_inputs(rules, &findings));
+    }
+    Ok(matrix::run(rules, &findings, |rule, check, text| {
+        match (check, judge.as_deref()) {
+            (Check::Llm, Some(judge)) => judge.outcome(rule, text),
+            _ => check::run(check, text, &context),
+        }
     }))
 }

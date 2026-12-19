@@ -121,7 +121,7 @@ fn rules_test_outputs_json_and_exits_only_for_failed_examples() {
         assert_eq!(output.status.code(), Some(expected), "{output:?}");
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["skippedFindingExamples"], 0);
-        assert_eq!(result["rules"][1]["status"], "unsupported");
+        assert_eq!(result["rules"][1]["status"], "unavailable");
         assert_eq!(result["rules"][2]["status"], "unavailable");
         assert_eq!(
             result["failures"].as_array().unwrap().len(),
@@ -130,7 +130,7 @@ fn rules_test_outputs_json_and_exits_only_for_failed_examples() {
         if expected == 1 {
             assert_eq!(result["failures"][0]["hits"][0]["end"], 7);
             let text = env.jr().args(["rules", "test"]).output().unwrap();
-            assert!(stdout(&text).contains("未対応"));
+            assert!(stdout(&text).contains("LLM の判定を流していません"));
             assert!(stdout(&text).contains("検査できず"));
             assert!(stdout(&text).contains("試験から外した指摘の例 0 件"));
             assert!(stdout(&text).contains("0..7 バイト"));
@@ -380,4 +380,92 @@ fn the_plugin_wires_the_hook_to_jr() {
     let skill = fs::read_to_string(root.join("skills/jr/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: jr\n"));
     assert!(skill.contains("disable-model-invocation: true"));
+}
+
+#[test]
+fn rules_test_judge_asks_claude_once_and_reuses_the_saved_answers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let bin = env.path("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    let reply = json!({"structured_output": {"results": [
+        {"id": 1, "violated": true, "quotes": ["上記"], "reason": "指す先が無い"},
+        {"id": 2, "violated": false, "quotes": [], "reason": "名前がある"},
+    ]}});
+    fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\nprintf 'run\\n' >> \"${{0%/*}}/calls\"\ncat > /dev/null\nprintf '%s\\n' '{reply}'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = env.path("example-rules.json");
+    fs::write(
+        &path,
+        json!({"version":1,"budget":{"maxRules":10,"maxChars":2000},"rules":[{
+            "id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+            "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。",
+            "check":{"kind":"llm"}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let judge = || {
+        let mut command = env.jr();
+        command
+            .env("PATH", &bin)
+            .args(["rules", "test", "--judge", "--format", "json"]);
+        command.output().unwrap()
+    };
+    let first = judge();
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let stderr = String::from_utf8(first.stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("claude を 1 回呼ぶ(本文 2 件。控えにある 0 件は聞かない)"),
+        "{stderr}"
+    );
+    let result: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(result["rules"][0]["status"], "checked");
+    assert_eq!(result["rules"][0]["ownBadHit"], true);
+    assert_eq!(result["rules"][0]["ownGoodClean"], true);
+
+    let second = judge();
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert!(
+        String::from_utf8(second.stderr)
+            .unwrap()
+            .contains("claude を 0 回呼ぶ")
+    );
+    assert_eq!(
+        fs::read_to_string(bin.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // claude が無ければ、判定できないだけで、ほかの検査は流れる。
+    let mut missing = env.jr();
+    missing
+        .env("PATH", env.path("empty"))
+        .args(["rules", "test", "--judge"]);
+    let missing = missing.output().unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8(missing.stderr)
+            .unwrap()
+            .contains("claude")
+    );
 }

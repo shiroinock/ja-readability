@@ -93,6 +93,10 @@ pub struct Proposal {
     /// この案が対象にするルールを作った(変えた)案の番号。整える段が入れる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<usize>,
+    /// 整える段の案が頼っている、対象でないルール(`remove` なら、含んでいるルール)。
+    /// その案が作った・変えたルールを、`needs` に入れる。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub basis: Vec<String>,
     /// 整える段が出した案か(指摘から作った案ではない)。整える段の案は、言い換え・まとめる前の例を残さない。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refine: bool,
@@ -391,10 +395,10 @@ fn apply_inner(rules: &Rules, picked: &[Pick<'_>], validate: bool) -> Result<Rul
                     .map(|id| find(&next, id).expect("check で確かめた"))
                     .collect();
                 // まとめると、残るのは先頭のルールの検査だけになる。検査が違うルールは、検査を失うのでまとめない。
-                if positions
-                    .iter()
-                    .any(|&at| next.rules[at].check != next.rules[positions[0]].check)
-                {
+                // 比べるのは検査の種類(`llm`・作り込みの名前)。`options` の違いは見ない(プロンプトの見せ方と合わせる)。
+                if positions.iter().any(|&at| {
+                    check_label(&next.rules[at]) != check_label(&next.rules[positions[0]])
+                }) {
                     bail!("{label}を当てられません: 検査が違うルールはまとめられません");
                 }
                 let mut merged = next.rules[positions[0]].clone();
@@ -725,6 +729,8 @@ impl ClaudeCli {
                     // `id` と `needs` は整える段が決める。LLM の答えは使わない。
                     proposal.id = None;
                     proposal.needs.clear();
+                    proposal.basis.clear();
+                    proposal.refine = false;
                     if let Err(reason) = proposal.check(rules) {
                         draft.dropped.push(reason);
                     } else if let Err(error) = apply_with(
@@ -864,6 +870,7 @@ mod tests {
             tags: vec!["体言止め".into()],
             id: None,
             needs: Vec::new(),
+            basis: Vec::new(),
             refine: false,
         }
     }

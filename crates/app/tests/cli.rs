@@ -1225,3 +1225,92 @@ fn adopt_all_follows_pinned_status_through_an_earlier_merge() {
     assert_eq!(rules["rules"][0]["title"], "まとめた");
     assert_eq!(rules["rules"][0]["pinned"], true);
 }
+
+#[test]
+fn a_refinement_that_relies_on_a_draft_rule_cannot_be_adopted_without_it() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+             "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let draft = json!({"title": "指示語は、指す先を名前で書く", "instead": "指す物の名前を書く。",
+        "reason": "名前が無いと、読み手は指す先を探し直す。", "bad": "これを直した。",
+        "good": "parseDate を直した。", "check": "llm"});
+    let proposals = env.path("p.json");
+    fs::write(
+        &proposals,
+        json!({"version": 1, "baseRulesVersion": 1, "createdAt": "2026-01-01T00:00:00+09:00",
+        "proposals": [
+            {"op": "add", "rule": draft, "why": "新しい", "from": ["2026-01-02-0002"], "tags": []}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // 整える段が「R01 は、案 1 が作る R04 に含まれる」として落とす案を出す。
+    let bin = fake_claude(
+        &env,
+        &json!({"proposals": [
+            {"op": "remove", "targets": ["R01"], "basis": ["R02"], "why": "R02 に含まれる"}
+        ]}),
+    );
+    let refined = env.path("refined.json");
+    let output = env
+        .jr()
+        .env("PATH", &bin)
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--out")
+        .arg(&refined)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let set: Value = serde_json::from_slice(&fs::read(&refined).unwrap()).unwrap();
+    assert_eq!(set["proposals"][1]["op"], "remove");
+    assert_eq!(set["proposals"][1]["basis"], json!(["R02"]));
+    assert_eq!(set["proposals"][1]["needs"], json!([1]));
+    // 案 2 だけ採ると、R02 が入らないまま R01 が消えるので、採らせない。
+    let alone = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&refined)
+        .args(["--pick", "2"])
+        .output()
+        .unwrap();
+    assert!(!alone.status.success());
+    assert!(String::from_utf8_lossy(&alone.stderr).contains("案 1 も採ってください"));
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
+    // 案 1 と 2 を一緒に採れば、通る。
+    let both = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&refined)
+        .args(["--pick", "1,2"])
+        .output()
+        .unwrap();
+    assert_eq!(both.status.code(), Some(0), "{both:?}");
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"][0]["id"], "R02");
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
+}

@@ -130,7 +130,7 @@ fn drops_proposals_that_cannot_be_applied_or_are_not_refinements() {
         {"op": "add", "rule": rule_draft(), "why": "整える段は足さない"},
         {"op": "addExample", "targets": ["R01"], "example": {"bad": "a", "good": "b"}, "why": "例"},
         {"op": "remove", "targets": ["R09"], "why": "対象が無い"},
-        {"op": "remove", "targets": ["R02"], "why": "R01 に含まれる"},
+        {"op": "remove", "targets": ["R02"], "basis": ["R01"], "why": "R01 に含まれる"},
         {"op": "rewrite", "targets": ["R02"], "rule": rule_draft(), "why": "同じ対象で重なる"},
         {"op": "rewrite", "targets": ["R03"], "rule": rule_draft(), "why": "固定は理由つきで採る"},
     ])));
@@ -166,7 +166,7 @@ fn caps_the_number_of_refinement_proposals() {
         rules.rules.push(rule);
     }
     let proposals: Vec<Value> = (0..7)
-        .map(|n| json!({"op": "remove", "targets": [format!("R{:02}", n + 4)], "why": "不要"}))
+        .map(|n| json!({"op": "remove", "targets": [format!("R{:02}", n + 4)], "basis": ["R01"], "why": "不要"}))
         .collect();
     let fixture = Fixture::new(&reply(json!(proposals)));
     let draft = fixture
@@ -234,12 +234,33 @@ fn refinement_proposals_are_checked_without_the_budget_so_an_over_budget_set_can
         rules.rules.push(rule);
     }
     let fixture = Fixture::new(&reply(json!([
-        {"op": "remove", "targets": ["R04"], "why": "重なる"},
-        {"op": "remove", "targets": ["R05"], "why": "重なる"},
+        {"op": "remove", "targets": ["R04"], "basis": ["R01"], "why": "重なる"},
+        {"op": "remove", "targets": ["R05"], "basis": ["R01"], "why": "重なる"},
     ])));
     let draft = fixture
         .cli()
         .refine_proposals(&request(&rules), &HashMap::new())
         .unwrap();
     assert_eq!(draft.proposals.len(), 2, "{:?}", draft.dropped);
+}
+
+#[test]
+fn a_removal_depends_on_the_draft_rule_that_contains_the_removed_one() {
+    // 草案の案 1 が作った R04 に含まれるので、R01 を落とす。落とす案は、案 1 にも頼る。
+    let mut rules = rules();
+    let mut r04 = rules.rules[0].clone();
+    r04.id = "R04".into();
+    rules.rules.push(r04);
+    let fixture = Fixture::new(&reply(json!([
+        {"op": "remove", "targets": ["R01"], "basis": ["R04", "R09", "R01"], "why": "R04 に含まれる"},
+        {"op": "remove", "targets": ["R02"], "why": "含むルールを名指ししない"},
+    ])));
+    let changed = HashMap::from([("R04".to_string(), vec![1])]);
+    let request = RefineRequest::new(&rules, &changed, &[], &[]);
+    let draft = fixture.cli().refine_proposals(&request, &changed).unwrap();
+    assert_eq!(draft.proposals.len(), 1, "{:?}", draft.dropped);
+    // 実在しないルール(R09)と対象自身(R01)は、頼っているルールに数えない。
+    assert_eq!(draft.proposals[0].basis, ["R04"]);
+    assert_eq!(draft.proposals[0].needs, [1]);
+    assert!(draft.dropped[0].contains("basis"), "{:?}", draft.dropped);
 }

@@ -300,6 +300,13 @@ fn write_proposal(
             "   ※固定のルールを変える案です。採るには `--reason {n}=理由` が要ります"
         )?;
     }
+    if !proposal.basis.is_empty() {
+        writeln!(
+            output,
+            "   頼るルール: {}",
+            show(&proposal.basis.join("・"))
+        )?;
+    }
     if !proposal.needs.is_empty() {
         writeln!(output, "   前提の案: {:?}", proposal.needs)?;
     }
@@ -449,6 +456,11 @@ fn adopt(
         .map(|(n, _)| *n)
         .collect();
     for n in reasons.keys() {
+        if all && !seen.contains(n) {
+            // `--all` が採らなかった案の理由は、使わない。
+            eprintln!("jr: --reason の案 {n} は、--all で採らないので使いません");
+            continue;
+        }
         ensure!(
             seen.contains(n),
             "--reason の案 {n} は、採る案に入っていません"
@@ -504,7 +516,8 @@ fn adopt(
             output,
             n,
             &set.proposals[n - 1],
-            pinned_numbers.contains(&n),
+            // 採ったあとの要約なので、理由の案内は出さない。
+            false,
         )?;
     }
     writeln!(

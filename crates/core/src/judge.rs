@@ -31,6 +31,8 @@ pub const DEFAULT_JUDGE_TIMEOUT: Duration = Duration::from_secs(120);
 /// プロンプトか答えの形を変えたら上げる(古い控えを使わないため)。
 const PROMPT_VERSION: u32 = 1;
 const CACHE_VERSION: u32 = 1;
+/// 時間切れがこの回数続いたら、残りの呼び出しをやめる。
+const MAX_TIMEOUTS: usize = 2;
 /// 控えがこれを超えたら、古い控えを捨てて作り直す。
 const CACHE_LIMIT: usize = 20_000;
 
@@ -127,6 +129,7 @@ impl Judge {
     /// 控えにない本文を聞いて、控えに足す。失敗は `outcome` で読める。
     pub fn prepare(&mut self, rules: &Rules, inputs: &Inputs) {
         let mut stopped: Option<String> = None;
+        let mut timeouts = 0;
         let mut changed = false;
         for (rule, texts) in self.resolve(rules, inputs) {
             for text in &texts {
@@ -143,6 +146,7 @@ impl Judge {
                 }
                 match self.ask(rule, chunk) {
                     Ok(verdicts) => {
+                        timeouts = 0;
                         for (text, verdict) in chunk.iter().zip(verdicts) {
                             let key = self.key(rule, text);
                             match verdict {
@@ -159,12 +163,20 @@ impl Judge {
                     }
                     Err(error) => {
                         let reason = describe(&error);
-                        if matches!(
-                            error,
-                            BackendError::Io(_)
-                                | BackendError::Usage { .. }
-                                | BackendError::Cancelled
-                        ) {
+                        timeouts = if matches!(error, BackendError::Timeout) {
+                            timeouts + 1
+                        } else {
+                            0
+                        };
+                        // 起動できない・使用量の上限・取り消し、または時間切れが続くときは、残りを聞かない。
+                        if timeouts >= MAX_TIMEOUTS
+                            || matches!(
+                                error,
+                                BackendError::Io(_)
+                                    | BackendError::Usage { .. }
+                                    | BackendError::Cancelled
+                            )
+                        {
                             stopped = Some(reason.clone());
                         }
                         for text in chunk {

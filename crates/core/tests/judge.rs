@@ -378,3 +378,20 @@ fn an_over_limit_cache_still_answers_from_cached_entries_and_merges_with_another
         0
     );
 }
+
+#[test]
+fn two_timeouts_in_a_row_stop_the_remaining_calls() {
+    let fixture = Fixture::new("sleep 30");
+    let rules = rules();
+    let many: Vec<String> = (0..3).map(|index| format!("本文 {index}")).collect();
+    let mut judge = Judge::new(fixture.cli(), None)
+        .unwrap()
+        .batch(1)
+        .timeout(Duration::from_millis(800));
+    judge.prepare(&rules, &vec![("R01".to_string(), many.clone())]);
+    assert_eq!(fixture.calls(), 2);
+    assert!(matches!(
+        judge.outcome(&rules.rules[0], &many[2]),
+        Outcome::Unavailable(reason) if reason.contains("時間切れ")
+    ));
+}

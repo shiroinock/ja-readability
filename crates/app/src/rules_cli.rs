@@ -7,9 +7,11 @@ use clap::{Subcommand, ValueEnum};
 use ja_readability_core::claude_cli::ClaudeCli;
 use ja_readability_core::dirs::Dirs;
 use ja_readability_core::export::{self, Applied, ImportAction, MarkdownAction};
-use ja_readability_core::finding::Findings;
+use ja_readability_core::finding::{Findings, Status};
+use ja_readability_core::import::{self, Proposal, ProposalSet};
 use ja_readability_core::judge::Judge;
 use ja_readability_core::matrix::{self, CheckStatus, MatrixReport};
+use ja_readability_core::proc::CancelHandle;
 use ja_readability_core::rules::Rules;
 
 #[derive(Subcommand)]
@@ -31,6 +33,27 @@ pub enum Command {
         /// LLM のルールも判定する(claude を呼ぶ)。呼び出しの数を先に標準エラーに出す。
         #[arg(long)]
         judge: bool,
+    },
+    /// 確定した指摘から、ルールの案を作る(claude を呼ぶ)。案は `--out` のファイルに書く。
+    Draft {
+        /// 取り込む指摘の id(複数可)。
+        #[arg(long = "finding", value_name = "ID")]
+        findings: Vec<String>,
+        /// まだ取り込んでいない確定した指摘をすべて取り込む。
+        #[arg(long, conflicts_with = "findings")]
+        all: bool,
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// `draft` が書いた案から、採るものを rules.json に当てる(版を 1 つ上げ、元をバックアップする)。
+    Adopt {
+        proposals: PathBuf,
+        /// 採る案の番号(1 から。複数可)。
+        #[arg(long, value_name = "N", value_delimiter = ',')]
+        pick: Vec<usize>,
+        /// すべて採る。
+        #[arg(long, conflicts_with = "pick")]
+        all: bool,
     },
     /// 差分を確認し、Claude Code の設定フォルダーにルールを書き出す。
     Export {
@@ -57,6 +80,12 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
         Command::Init { from, force } => init(dirs, &from, force, Local::now(), &mut output),
         Command::Check => check(dirs, &mut output),
         Command::Test { format, judge } => test_examples(dirs, format, judge, &mut output),
+        Command::Draft { findings, all, out } => draft(dirs, &findings, all, &out, &mut output),
+        Command::Adopt {
+            proposals,
+            pick,
+            all,
+        } => adopt(dirs, &proposals, &pick, all, Local::now(), &mut output),
         Command::Export { claude_dir, yes } => {
             let default_dir = crate::claude_config_dir();
             let (dir, default_dir) = match claude_dir {
@@ -115,6 +144,190 @@ fn check(dirs: &Dirs, output: &mut impl Write) -> Result<()> {
         "ルール {} / {} 件、Markdown {} / {} 文字",
         usage.rules, rules.budget.max_rules, usage.chars, rules.budget.max_chars
     )?;
+    Ok(())
+}
+
+fn draft(
+    dirs: &Dirs,
+    ids: &[String],
+    all: bool,
+    out: &Path,
+    output: &mut impl Write,
+) -> Result<()> {
+    let rules = load(dirs)?;
+    let store = Findings::new(dirs);
+    let findings = if all {
+        import::importable(&store, &rules)?
+    } else {
+        ensure!(!ids.is_empty(), "--finding か --all を指定してください");
+        let mut seen = std::collections::HashSet::new();
+        ids.iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .map(|id| {
+                let finding = store.load(id)?;
+                ensure!(
+                    finding.status == Status::Confirmed,
+                    "指摘 {id} は確定していません"
+                );
+                Ok(finding)
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+    ensure!(!findings.is_empty(), "取り込む指摘がありません");
+    ensure!(
+        !same_file(out, &dirs.rules_file()),
+        "--out に rules.json は指定できません(別のファイルを指定してください)"
+    );
+    let cli = ClaudeCli::from_dirs(dirs).context("claude を起動できません")?;
+    eprintln!("jr: ルールの案: claude を {} 回呼ぶ", findings.len());
+    let results = import::draft_all(&cli, &rules, &findings, &CancelHandle::default());
+    let mut set = ProposalSet {
+        version: import::SET_VERSION,
+        base_rules_version: rules.version,
+        created_at: Local::now().to_rfc3339(),
+        proposals: Vec::new(),
+    };
+    let mut failed = 0;
+    for (id, result) in results {
+        match result {
+            Ok(draft) => {
+                for reason in &draft.dropped {
+                    eprintln!("jr: 指摘 {id}: 当てられない案を捨てた({reason})");
+                }
+                if draft.proposals.is_empty() {
+                    writeln!(output, "指摘 {id}: 案なし")?;
+                }
+                set.proposals.extend(draft.proposals);
+            }
+            Err(error) => {
+                failed += 1;
+                eprintln!("jr: 指摘 {id}: 案を作れなかった: {error}");
+            }
+        }
+    }
+    if set.proposals.is_empty() {
+        // 前の案のファイルを、空で上書きしない。
+        ensure!(failed == 0, "案を作れなかった指摘が {failed} 件あります");
+        writeln!(output, "案はありませんでした(ファイルは書いていません)")?;
+        return Ok(());
+    }
+    let mut json = serde_json::to_vec_pretty(&set)?;
+    json.push(b'\n');
+    let temp = out.with_extension("json.tmp");
+    std::fs::write(&temp, json).with_context(|| format!("{} に書けません", temp.display()))?;
+    std::fs::rename(&temp, out).with_context(|| format!("{} に置けません", out.display()))?;
+    for (index, proposal) in set.proposals.iter().enumerate() {
+        write_proposal(output, index + 1, proposal)?;
+    }
+    writeln!(
+        output,
+        "案 {} 件を {} に書いた。採るには `jr rules adopt {} --pick <番号>`(`--all` で全部)",
+        set.proposals.len(),
+        out.display(),
+        out.display()
+    )?;
+    ensure!(failed == 0, "案を作れなかった指摘が {failed} 件あります");
+    Ok(())
+}
+
+/// 同じファイルを指すか(まだ無いファイルは、親の実体と名前で比べる)。
+fn same_file(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        match path.canonicalize() {
+            Ok(real) => Some(real),
+            Err(_) => Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)),
+        }
+    };
+    matches!((resolve(a), resolve(b)), (Some(a), Some(b)) if a == b)
+}
+
+fn write_proposal(output: &mut impl Write, n: usize, proposal: &Proposal) -> Result<()> {
+    // 案の文字は LLM が作るので、制御文字で画面を書き換えられないよう、すべて escape して出す。
+    let show = |text: &str| text.escape_debug().to_string();
+    write!(output, "{n}. {}", proposal.op.label())?;
+    if !proposal.targets.is_empty() {
+        write!(output, " {}", show(&proposal.targets.join("・")))?;
+    }
+    if let Some(rule) = &proposal.rule {
+        write!(output, " 「{}」(検査 {})", show(&rule.title), rule.check)?;
+    }
+    writeln!(output, "  指摘 {}", show(&proposal.from.join("・")))?;
+    writeln!(output, "   理由: {}", show(&proposal.why))?;
+    if let Some(rule) = &proposal.rule {
+        writeln!(output, "   代わりに: {}", show(&rule.instead))?;
+        writeln!(output, "   理由の一文: {}", show(&rule.reason))?;
+        writeln!(output, "   悪い例: {}", show(&rule.bad))?;
+        writeln!(output, "   良い例: {}", show(&rule.good))?;
+    }
+    if let Some(example) = &proposal.example {
+        writeln!(output, "   試験の悪い例: {}", show(&example.bad))?;
+        writeln!(output, "   試験の良い例: {}", show(&example.good))?;
+    }
+    Ok(())
+}
+
+fn adopt(
+    dirs: &Dirs,
+    file: &Path,
+    pick: &[usize],
+    all: bool,
+    now: DateTime<Local>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let bytes = std::fs::read(file).with_context(|| format!("{} を読めません", file.display()))?;
+    let set: ProposalSet = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} の案を読めません", file.display()))?;
+    ensure!(set.version == import::SET_VERSION, "案の版が合いません");
+    let rules = load(dirs)?;
+    ensure!(
+        set.base_rules_version == rules.version,
+        "案を作ったあとに rules.json の版が変わりました(案 {} / いま {})。案を作り直してください",
+        set.base_rules_version,
+        rules.version
+    );
+    let numbers: Vec<usize> = if all {
+        // 落とす案は、番号で選んだときだけ採る。
+        let (removals, rest): (Vec<_>, Vec<_>) =
+            (1..=set.proposals.len()).partition(|n| set.proposals[n - 1].op == import::Op::Remove);
+        if !removals.is_empty() {
+            eprintln!("jr: --all では落とす案を採りません(案 {removals:?} は --pick で選びます)");
+        }
+        rest
+    } else {
+        pick.to_vec()
+    };
+    ensure!(
+        !numbers.is_empty(),
+        "--pick か --all で採る案を指定してください"
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut picked = Vec::new();
+    for n in numbers {
+        ensure!(
+            (1..=set.proposals.len()).contains(&n),
+            "案 {n} はありません(1〜{})",
+            set.proposals.len()
+        );
+        ensure!(seen.insert(n), "案 {n} が重複しています");
+        picked.push(&set.proposals[n - 1]);
+    }
+    let next = import::apply(&rules, &picked)?;
+    let backup = next.replace_expecting(dirs, now, Some(rules.version))?;
+    for (index, proposal) in picked.iter().enumerate() {
+        write_proposal(output, index + 1, proposal)?;
+    }
+    writeln!(
+        output,
+        "rules.json を版 {} → {} にした(ルール {} 件)",
+        rules.version,
+        next.version,
+        next.rules.len()
+    )?;
+    if let Some(path) = backup {
+        writeln!(output, "バックアップ: {}", path.display())?;
+    }
+    writeln!(output, "書き出すには `jr rules export`")?;
     Ok(())
 }
 

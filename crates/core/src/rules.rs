@@ -51,8 +51,21 @@ pub struct Rule {
     pub pinned: bool,
     #[serde(default)]
     pub from: Vec<String>,
+    /// 例の試験にだけ使う、悪い例と良い例の組(`ja-readability.md` には書かない)。
+    #[serde(
+        default,
+        rename = "testExamples",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub test_examples: Vec<TestExample>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestExample {
+    pub bad: String,
+    pub good: String,
 }
 
 fn present_check<'de, D: Deserializer<'de>>(
@@ -61,7 +74,7 @@ fn present_check<'de, D: Deserializer<'de>>(
     serde_json::Value::deserialize(input).map(Some)
 }
 
-fn sentence_count(text: &str) -> usize {
+pub(crate) fn sentence_count(text: &str) -> usize {
     let mut brackets = Vec::new();
     let mut count = 0;
     let mut has_text = false;
@@ -210,6 +223,42 @@ impl Rules {
         Ok(Some(saved))
     }
 
+    /// 検査して、いまの rules.json を `backups/` に残してから置き換える。
+    /// 置き換え前に別の手で変わっていたら置き換えない。バックアップの置き場を返す。
+    pub fn replace(&self, dirs: &Dirs, now: DateTime<Local>) -> Result<Option<PathBuf>> {
+        self.replace_expecting(dirs, now, None)
+    }
+
+    /// `replace` の前に、いまの rules.json の版が `expected` であることを確かめる
+    /// (読んでから置くまでの間に、別の取り込みが入っていないこと)。
+    pub fn replace_expecting(
+        &self,
+        dirs: &Dirs,
+        now: DateTime<Local>,
+        expected: Option<u32>,
+    ) -> Result<Option<PathBuf>> {
+        let json = self.validated_json()?;
+        let path = dirs.rules_file();
+        let Some(previous) = read_optional(&path)? else {
+            write_new_atomic(&path, &json).context("rules.json を作れません")?;
+            return Ok(None);
+        };
+        if let Some(expected) = expected {
+            let current = Self::parse(&path, &previous)?.version;
+            ensure!(
+                current == expected,
+                "rules.json の版が変わりました(読んだとき {expected} / いま {current})。案を作り直してください"
+            );
+        }
+        let saved = backup(&dirs.backups(), "rules.json", &backup_stamp(now), &previous)?;
+        ensure!(
+            read_optional(&path)?.as_deref() == Some(previous.as_slice()),
+            "rules.json が置き換えの前に変わりました"
+        );
+        write_atomic(&path, &json)?;
+        Ok(Some(saved))
+    }
+
     fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
         serde_json::from_slice(bytes)
             .with_context(|| format!("{} の JSON を読めません", path.display()))
@@ -321,6 +370,55 @@ pub(crate) mod tests {
         let dirs = dirs(tmp.path());
         assert!(rules.save(&dirs).is_err());
         assert!(Rules::load(&dirs).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_examples_are_optional_and_survive_a_round_trip() {
+        let mut rules = sample();
+        assert!(rules.rules[0].test_examples.is_empty());
+        let json = serde_json::to_string(&rules).unwrap();
+        assert!(!json.contains("testExamples"));
+        rules.rules[0].test_examples = vec![TestExample {
+            bad: "上記を直した。".into(),
+            good: "parseDate を直した。".into(),
+        }];
+        let json = serde_json::to_string(&rules).unwrap();
+        assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), rules);
+        // 例は ja-readability.md に書かない。
+        assert!(!render_markdown(&rules).contains("上記を直した。"));
+    }
+
+    #[test]
+    fn replace_backs_up_the_previous_file_and_creates_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        let rules = sample();
+        assert_eq!(rules.replace(&dirs, fixed_time()).unwrap(), None);
+        let mut next = rules.clone();
+        next.version += 1;
+        let saved = next.replace(&dirs, fixed_time()).unwrap().unwrap();
+        assert_eq!(Rules::load(&dirs).unwrap().unwrap().version, next.version);
+        let before: Rules = serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
+        assert_eq!(before, rules);
+    }
+
+    #[test]
+    fn replace_expecting_refuses_when_the_version_changed_after_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        let rules = sample();
+        rules.replace(&dirs, fixed_time()).unwrap();
+        let mut other = rules.clone();
+        other.version += 1;
+        other.replace(&dirs, fixed_time()).unwrap();
+        let mut stale = rules.clone();
+        stale.version += 1;
+        let error = stale
+            .replace_expecting(&dirs, fixed_time(), Some(rules.version))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("版が変わりました"), "{error}");
+        assert_eq!(Rules::load(&dirs).unwrap().unwrap(), other);
     }
 
     #[test]

@@ -100,6 +100,20 @@ jr rules export
 答えは `$XDG_CACHE_HOME/ja-readability/judgements.json` に控えます。ルールの文やモデルが同じなら聞き直しません（控えには、判定した本文からの引用と理由が入ります）。
 `--judge` が無いとき、判定できない `llm` のルールは「検査できず」と表に出ます。
 
+### 確定した指摘からルールの案を作る
+
+```sh
+jr rules draft --all --out proposals.json      # まだ取り込んでいない確定した指摘すべて(--finding <id> で指定もできる)
+jr rules adopt proposals.json --pick 1,3       # 採る案の番号(--all で全部)
+jr rules export                                # 書き出しは今までどおり
+```
+
+`draft` は指摘 1 件につき `claude` を 1 回呼び(同時に 3 件まで)、案を番号つきで出して `--out` のファイルに書きます。
+案は「足す」「まとめる」「言い換える」「例を足す」「落とす」の 5 種類で、`rules.json` は変わりません。
+`adopt` は採った案を順に当て、`rules.json` の版を 1 つ上げます(元のファイルは `backups/` に残ります)。
+`--all` は「落とす」案を採りません(番号で選びます)。案を作ったあとに版が変わっていたら採りません。`--out` に `rules.json` は指定できません。固定(`pinned`)のルールを変える案は、案づくりで捨てられ、`adopt` でも当たりません。
+「例を足す」は、`rules.json` の `testExamples`(例の試験にだけ使う悪い例・良い例)に入り、`ja-readability.md` には書かれません。
+
 英単語の検査では、`config.toml` の共通の許可リストも使います。
 
 ```toml

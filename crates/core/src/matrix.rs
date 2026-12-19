@@ -230,6 +230,9 @@ fn collect_examples(
         let bad_index = examples.len();
         add_pair(&mut examples, &rule.id, &rule.bad, &rule.good, None);
         own.push((bad_index, bad_index + 1));
+        for example in &rule.test_examples {
+            add_pair(&mut examples, &rule.id, &example.bad, &example.good, None);
+        }
         let mut seen = HashSet::new();
         for id in rule.from.iter().filter(|id| seen.insert(id.as_str())) {
             let Ok(finding) = findings.load(id) else {
@@ -541,5 +544,40 @@ mod tests {
             serde_json::to_value(skipped).unwrap()["skippedFindingExamples"],
             1
         );
+    }
+
+    #[test]
+    fn test_examples_join_the_matrix_and_only_the_own_pair_is_the_rules_own_example() {
+        let temp = tempfile::tempdir().unwrap();
+        let findings = Findings::new(&dirs(temp.path()));
+        let mut rules = sample();
+        rules.rules[0].check = Some(json!({"kind":"builtin","name":"arrow-only-bullet"}));
+        rules.rules[0].bad = "- A → B".into();
+        rules.rules[0].good = "- A を B にした。".into();
+        rules.rules[0].test_examples = vec![crate::rules::TestExample {
+            bad: "- C → D".into(),
+            good: "- C を D にした。".into(),
+        }];
+        let report = run(&rules, &findings, |_, _, text| {
+            Outcome::Hits(crate::checks::run(
+                &Builtin::ArrowOnlyBullet,
+                text,
+                &ChecksConfig::default(),
+            ))
+        });
+        let texts: Vec<_> = report.examples.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "- A → B",
+                "- A を B にした。",
+                "- C → D",
+                "- C を D にした。"
+            ]
+        );
+        assert_eq!(report.rules[0].own_bad_hit, Some(true));
+        assert_eq!(report.rules[0].own_good_clean, Some(true));
+        assert_eq!(report.rules[0].accuracy.total, 2);
+        assert!(report.failures.is_empty());
     }
 }

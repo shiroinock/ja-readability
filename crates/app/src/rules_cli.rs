@@ -157,10 +157,12 @@ fn draft(
     let rules = load(dirs)?;
     let store = Findings::new(dirs);
     let findings = if all {
-        import::importable(&store)?
+        import::importable(&store, &rules)?
     } else {
         ensure!(!ids.is_empty(), "--finding か --all を指定してください");
+        let mut seen = std::collections::HashSet::new();
         ids.iter()
+            .filter(|id| seen.insert(id.as_str()))
             .map(|id| {
                 let finding = store.load(id)?;
                 ensure!(
@@ -199,9 +201,17 @@ fn draft(
             }
         }
     }
+    if set.proposals.is_empty() {
+        // 前の案のファイルを、空で上書きしない。
+        ensure!(failed == 0, "案を作れなかった指摘が {failed} 件あります");
+        writeln!(output, "案はありませんでした(ファイルは書いていません)")?;
+        return Ok(());
+    }
     let mut json = serde_json::to_vec_pretty(&set)?;
     json.push(b'\n');
-    std::fs::write(out, json).with_context(|| format!("{} に書けません", out.display()))?;
+    let temp = out.with_extension("json.tmp");
+    std::fs::write(&temp, json).with_context(|| format!("{} に書けません", temp.display()))?;
+    std::fs::rename(&temp, out).with_context(|| format!("{} に置けません", out.display()))?;
     for (index, proposal) in set.proposals.iter().enumerate() {
         write_proposal(output, index + 1, proposal)?;
     }

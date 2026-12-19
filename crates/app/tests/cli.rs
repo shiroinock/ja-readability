@@ -638,6 +638,17 @@ fn draft_and_adopt_turn_a_finding_into_a_new_rules_version() {
         .collect();
     assert_eq!(backups.len(), 1);
 
+    // 採った指摘は、書き出す前でも取り込み済みとして、もう案にしない。
+    let again = env
+        .jr()
+        .env("PATH", &bin)
+        .args(["rules", "draft", "--all", "--out"])
+        .arg(env.path("again.json"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&again.stderr).contains("取り込む指摘がありません"));
+    assert!(!env.path("again.json").exists());
+
     // 案を作ったあとに版が変わったら、採らない。
     let stale = env
         .jr()

@@ -229,12 +229,21 @@ pub(crate) fn max_number(rules: &Rules) -> u32 {
         .unwrap_or(0)
 }
 
-/// プロンプトに見せる、ルールの検査の名前(`llm`・作り込みの名前・`none`)。
+/// プロンプトに見せる・まとめるときに比べる、ルールの検査の名前
+/// (`llm`・作り込みや textlint の名前に、`options` があれば足したもの・`none`)。
 pub(crate) fn check_label(rule: &Rule) -> String {
-    crate::check::Check::parse(rule.check.as_ref())
-        .name()
-        .unwrap_or("none")
-        .to_owned()
+    let check = crate::check::Check::parse(rule.check.as_ref());
+    let Some(name) = check.name() else {
+        return "none".into();
+    };
+    match rule.check.as_ref().and_then(|value| value.get("options")) {
+        Some(options)
+            if !options.is_null() && options.as_object().is_none_or(|o| !o.is_empty()) =>
+        {
+            format!("{name}{options}")
+        }
+        _ => name.to_owned(),
+    }
 }
 
 /// `floor` は、採り始める前の最大の番号。途中で落としたルールの番号を、あとの案で使い回さない。
@@ -395,7 +404,7 @@ fn apply_inner(rules: &Rules, picked: &[Pick<'_>], validate: bool) -> Result<Rul
                     .map(|id| find(&next, id).expect("check で確かめた"))
                     .collect();
                 // まとめると、残るのは先頭のルールの検査だけになる。検査が違うルールは、検査を失うのでまとめない。
-                // 比べるのは検査の種類(`llm`・作り込みの名前)。`options` の違いは見ない(プロンプトの見せ方と合わせる)。
+                // 比べるのは検査の名前と `options`(プロンプトに見せるものと同じ)。
                 if positions.iter().any(|&at| {
                     check_label(&next.rules[at]) != check_label(&next.rules[positions[0]])
                 }) {
@@ -959,6 +968,18 @@ mod tests {
         assert!(pinned.rules[0].pinned);
         assert_eq!(merged.from, ["2026-01-01-0001", "2026-01-02-0002"]);
         assert_eq!(merged.tags, ["指示語", "体言止め"]);
+        // 同じ名前でも `options` が違う検査は、まとめない(片方の条件を失うため)。
+        let mut counted = rules.clone();
+        counted.rules[0].check =
+            Some(json!({"kind": "builtin", "name": "comma-count", "options": {"max": 3}}));
+        counted.rules[1].check =
+            Some(json!({"kind": "builtin", "name": "comma-count", "options": {"max": 1}}));
+        let error = apply(&counted, &[&proposal(Op::Merge, &["R01", "R02"])])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("検査が違う"), "{error}");
+        counted.rules[1].check = counted.rules[0].check.clone();
+        assert!(apply(&counted, &[&proposal(Op::Merge, &["R01", "R02"])]).is_ok());
         // 検査が違うルールはまとめない(検査を失うため)。
         let error = apply(&mixed, &[&proposal(Op::Merge, &["R01", "R02"])])
             .unwrap_err()

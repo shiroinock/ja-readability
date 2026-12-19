@@ -264,3 +264,35 @@ fn a_removal_depends_on_the_draft_rule_that_contains_the_removed_one() {
     assert_eq!(draft.proposals[0].needs, [1]);
     assert!(draft.dropped[0].contains("basis"), "{:?}", draft.dropped);
 }
+
+#[test]
+fn refinements_depend_on_earlier_refinements_and_never_remove_each_others_basis() {
+    let mut rules = rules();
+    let mut r04 = rules.rules[0].clone();
+    r04.id = "R04".into();
+    rules.rules.push(r04);
+    let fixture = Fixture::new(&reply(json!([
+        {"op": "rewrite", "targets": ["R04"], "rule": rule_draft(), "why": "R01 を取り込む"},
+        {"op": "remove", "targets": ["R01"], "basis": ["R04", "R04"], "why": "R04 に含まれる"},
+        // 互いに落とし合う案(元の書き方が残らなくなる)は、あとの方を捨てる。
+        {"op": "remove", "targets": ["R02"], "basis": ["R01"], "why": "R01 に含まれる"},
+    ])));
+    let mut request = request(&rules);
+    request.base = 3;
+    let draft = fixture
+        .cli()
+        .refine_proposals(&request, &HashMap::new())
+        .unwrap();
+    assert_eq!(draft.proposals.len(), 2, "{:?}", draft.dropped);
+    // 案 4(R04 の言い換え)が、案 5(R01 を落とす。R04 に頼る)の前提になる。同じ頼るルールは 1 つにまとまる。
+    assert_eq!(draft.proposals[1].needs, [4]);
+    assert_eq!(draft.proposals[1].basis, ["R04"]);
+    assert!(
+        draft
+            .dropped
+            .iter()
+            .any(|reason| reason.contains("消える") || reason.contains("消す")),
+        "{:?}",
+        draft.dropped
+    );
+}

@@ -177,6 +177,8 @@ pub struct RefineRequest {
     changed: Vec<String>,
     conflicts: Vec<Conflict>,
     warnings: Vec<String>,
+    /// 整える案を足す前の、案のファイルの案の数(整える案の番号の始まり)。
+    pub base: usize,
     pub timeout: Duration,
     pub cancel: CancelHandle,
 }
@@ -195,6 +197,7 @@ impl RefineRequest {
             changed,
             conflicts: conflicts.to_vec(),
             warnings: warnings.to_vec(),
+            base: 0,
             timeout: DEFAULT_REFINE_TIMEOUT,
             cancel: CancelHandle::default(),
         }
@@ -320,6 +323,10 @@ impl ClaudeCli {
             serde_json::from_value(value).map_err(|_| BackendError::NoStructuredOutput)?;
         let mut draft = Draft::default();
         let mut used: HashSet<String> = HashSet::new();
+        // 同じ答えの中の、前の整える案との関係(番号は、案のファイルでの番号)。
+        let mut changed_here: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut removed_here: HashSet<String> = HashSet::new();
+        let mut relied_here: HashSet<String> = HashSet::new();
         for value in reply.proposals {
             let Ok(mut proposal) = serde_json::from_value::<Proposal>(value) else {
                 draft.dropped.push("案の形を読めない".into());
@@ -357,20 +364,45 @@ impl ClaudeCli {
             proposal.basis.retain(|id| {
                 !proposal.targets.contains(id) && req.after.rules.iter().any(|r| r.id == *id)
             });
-            proposal.basis.dedup();
+            let mut seen = HashSet::new();
+            proposal.basis.retain(|id| seen.insert(id.clone()));
             if proposal.op == Op::Remove && proposal.basis.is_empty() {
                 draft
                     .dropped
                     .push("落とす案に、含んでいるルール(basis)が無い".into());
                 continue;
             }
+            // 消えるルール(落とす案の対象、まとめて残らないルール)。
+            let vanishing: Vec<String> = match proposal.op {
+                Op::Remove => proposal.targets.clone(),
+                Op::Merge => proposal.targets[1..].to_vec(),
+                _ => Vec::new(),
+            };
+            if proposal.basis.iter().any(|id| removed_here.contains(id)) {
+                draft
+                    .dropped
+                    .push("頼るルールが、別の整える案で消える".into());
+                continue;
+            }
+            if vanishing.iter().any(|id| relied_here.contains(id)) {
+                draft
+                    .dropped
+                    .push("別の整える案が頼っているルールを消す".into());
+                continue;
+            }
+            let number = req.base + draft.proposals.len() + 1;
             let mut needs: Vec<usize> = proposal
                 .targets
                 .iter()
                 .chain(&proposal.basis)
-                .filter_map(|id| changed_by.get(id))
-                .flatten()
-                .copied()
+                .flat_map(|id| {
+                    changed_by
+                        .get(id)
+                        .into_iter()
+                        .chain(changed_here.get(id))
+                        .flatten()
+                        .copied()
+                })
                 .collect();
             needs.sort_unstable();
             needs.dedup();
@@ -381,6 +413,11 @@ impl ClaudeCli {
             proposal.id = None;
             proposal.refine = true;
             used.extend(proposal.targets.iter().cloned());
+            for id in &proposal.targets {
+                changed_here.entry(id.clone()).or_default().push(number);
+            }
+            removed_here.extend(vanishing);
+            relied_here.extend(proposal.basis.iter().cloned());
             draft.proposals.push(proposal);
         }
         Ok(draft)

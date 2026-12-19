@@ -223,7 +223,10 @@ fn draft(
         match result {
             Ok(draft) => {
                 for reason in &draft.dropped {
-                    eprintln!("jr: 指摘 {id}: 当てられない案を捨てた({reason})");
+                    eprintln!(
+                        "jr: 指摘 {id}: 当てられない案を捨てた({})",
+                        reason.escape_debug()
+                    );
                 }
                 if draft.proposals.is_empty() {
                     writeln!(output, "指摘 {id}: 案なし")?;
@@ -232,7 +235,10 @@ fn draft(
             }
             Err(error) => {
                 failed += 1;
-                eprintln!("jr: 指摘 {id}: 案を作れなかった: {error}");
+                eprintln!(
+                    "jr: 指摘 {id}: 案を作れなかった: {}",
+                    error.to_string().escape_debug()
+                );
             }
         }
     }
@@ -403,11 +409,12 @@ fn adopt(
                 })
                 .map(|(n, _)| *n)
                 .collect();
-            if next.is_empty() {
+            // 外すと、あとの案の「固定か」が変わるので、いちばん前の 1 件だけを外して、やり直す。
+            let Some(&first) = next.first() else {
                 break;
-            }
-            rest.retain(|n| !next.contains(n));
-            held.extend(next);
+            };
+            rest.retain(|n| *n != first);
+            held.push(first);
         }
         held.sort_unstable();
         if !held.is_empty() {
@@ -588,7 +595,10 @@ fn refine(
                 Some(judge)
             }
             Err(error) => {
-                eprintln!("jr: 警告: LLM の判定を流せません: {error:#}");
+                eprintln!(
+                    "jr: 警告: LLM の判定を流せません: {}",
+                    format!("{error:#}").escape_debug()
+                );
                 None
             }
         }
@@ -614,7 +624,7 @@ fn refine(
         .collect();
     if !unjudged.is_empty() && judge_state.is_some() {
         let note = format!("LLM のルールを判定できなかった: {}", unjudged.join("、"));
-        eprintln!("jr: {note}");
+        eprintln!("jr: {}", note.escape_debug());
         notes.push(note);
     }
     let mut refinement = r::refinement(
@@ -632,7 +642,10 @@ fn refine(
             Ok(cli) => Some(cli),
             Err(error) => {
                 // 機械の確かめは、claude が無くても結果に残す。
-                eprintln!("jr: 整える案を作れなかった: {error}");
+                eprintln!(
+                    "jr: 整える案を作れなかった: {}",
+                    error.to_string().escape_debug()
+                );
                 notes.push(format!("整える案を作れなかった({error})"));
                 None
             }
@@ -640,22 +653,29 @@ fn refine(
     };
     if let Some(cli) = cli {
         eprintln!("jr: 整える案: claude を 1 回呼ぶ");
-        let request = r::RefineRequest::new(
+        let mut request = r::RefineRequest::new(
             &sim.after,
             &sim.changed_by,
             &refinement.conflicts,
             &refinement.warnings,
         );
+        request.base = proposals.len();
         match cli.refine_proposals(&request, &sim.changed_by) {
             Ok(draft) => {
                 for reason in &draft.dropped {
-                    eprintln!("jr: 当てられない整える案を捨てた({reason})");
+                    eprintln!(
+                        "jr: 当てられない整える案を捨てた({})",
+                        reason.escape_debug()
+                    );
                     notes.push(format!("整える案を捨てた({reason})"));
                 }
                 proposals.extend(draft.proposals);
             }
             Err(error) => {
-                eprintln!("jr: 整える案を作れなかった: {error}");
+                eprintln!(
+                    "jr: 整える案を作れなかった: {}",
+                    error.to_string().escape_debug()
+                );
                 notes.push(format!("整える案を作れなかった({error})"));
             }
         }
@@ -745,7 +765,10 @@ fn test_examples(
                 Some(judge)
             }
             Err(error) => {
-                eprintln!("jr: 警告: LLM の判定を流せません: {error:#}");
+                eprintln!(
+                    "jr: 警告: LLM の判定を流せません: {}",
+                    format!("{error:#}").escape_debug()
+                );
                 None
             }
         }

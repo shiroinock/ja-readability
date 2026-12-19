@@ -174,6 +174,10 @@ fn draft(
             .collect::<Result<Vec<_>>>()?
     };
     ensure!(!findings.is_empty(), "取り込む指摘がありません");
+    ensure!(
+        !same_file(out, &dirs.rules_file()),
+        "--out に rules.json は指定できません(別のファイルを指定してください)"
+    );
     let cli = ClaudeCli::from_dirs(dirs).context("claude を起動できません")?;
     eprintln!("jr: ルールの案: claude を {} 回呼ぶ", findings.len());
     let results = import::draft_all(&cli, &rules, &findings, &CancelHandle::default());
@@ -226,6 +230,18 @@ fn draft(
     Ok(())
 }
 
+/// 同じファイルを指すか(まだ無いファイルは、親の実体と名前で比べる)。
+fn same_file(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        match path.canonicalize() {
+            Ok(real) => Some(real),
+            Err(_) => Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)),
+        }
+    };
+    matches!((resolve(a), resolve(b)), (Some(a), Some(b)) if a == b)
+}
+
 fn write_proposal(output: &mut impl Write, n: usize, proposal: &Proposal) -> Result<()> {
     write!(output, "{n}. {}", proposal.op.label())?;
     if !proposal.targets.is_empty() {
@@ -268,7 +284,13 @@ fn adopt(
         rules.version
     );
     let numbers: Vec<usize> = if all {
-        (1..=set.proposals.len()).collect()
+        // 落とす案は、番号で選んだときだけ採る。
+        let (removals, rest): (Vec<_>, Vec<_>) =
+            (1..=set.proposals.len()).partition(|n| set.proposals[n - 1].op == import::Op::Remove);
+        if !removals.is_empty() {
+            eprintln!("jr: --all では落とす案を採りません(案 {removals:?} は --pick で選びます)");
+        }
+        rest
     } else {
         pick.to_vec()
     };
@@ -288,7 +310,7 @@ fn adopt(
         picked.push(&set.proposals[n - 1]);
     }
     let next = import::apply(&rules, &picked)?;
-    let backup = next.replace(dirs, now)?;
+    let backup = next.replace_expecting(dirs, now, Some(rules.version))?;
     for (index, proposal) in picked.iter().enumerate() {
         write_proposal(output, index + 1, proposal)?;
     }

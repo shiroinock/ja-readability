@@ -697,3 +697,79 @@ fn draft_refuses_nothing_to_import_and_a_missing_claude() {
     );
     assert!(!out.exists());
 }
+
+#[test]
+fn adopt_all_leaves_removals_and_draft_refuses_the_rules_file_as_output() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":5,"maxChars":4000},"rules":[
+            {"id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+             "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。"},
+            {"id":"R02","title":"矢印だけにしない","instead":"関係を動詞で書く。",
+             "reason":"矢印は関係を表さない。","bad":"- A → B","good":"- A を B にした。"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    confirmed_finding(&env, "2026-01-02-0002");
+    let bin = fake_claude(
+        &env,
+        &json!({"proposals": [
+            {"op": "remove", "targets": ["R02"], "why": "不要"},
+            {"op": "addExample", "targets": ["R01"],
+             "example": {"bad": "それを直した。", "good": "parseDate を直した。"}, "why": "例"}
+        ]}),
+    );
+    let rules_path = env.path("data/ja-readability/rules/rules.json");
+    let refused = env
+        .jr()
+        .env("PATH", &bin)
+        .args(["rules", "draft", "--all", "--out"])
+        .arg(&rules_path)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("rules.json は指定できません"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&rules_path).unwrap()).unwrap()["version"],
+        1
+    );
+
+    let proposals = env.path("proposals.json");
+    assert!(
+        env.jr()
+            .env("PATH", &bin)
+            .args(["rules", "draft", "--all", "--out"])
+            .arg(&proposals)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let adopted = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&proposals)
+        .arg("--all")
+        .output()
+        .unwrap();
+    assert_eq!(adopted.status.code(), Some(0), "{adopted:?}");
+    assert!(String::from_utf8_lossy(&adopted.stderr).contains("落とす案を採りません"));
+    let rules: Value = serde_json::from_slice(&fs::read(&rules_path).unwrap()).unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rules["rules"][0]["testExamples"][0]["bad"],
+        "それを直した。"
+    );
+}

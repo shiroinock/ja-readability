@@ -199,14 +199,18 @@ impl RuleDraft {
     }
 }
 
-fn next_id(rules: &Rules) -> String {
-    let max = rules
+fn max_number(rules: &Rules) -> u32 {
+    rules
         .rules
         .iter()
         .filter_map(|rule| rule.id.strip_prefix('R')?.parse::<u32>().ok())
         .max()
-        .unwrap_or(0);
-    format!("R{:02}", max + 1)
+        .unwrap_or(0)
+}
+
+/// `floor` は、採り始める前の最大の番号。途中で落としたルールの番号を、あとの案で使い回さない。
+fn next_id(rules: &Rules, floor: u32) -> String {
+    format!("R{:02}", max_number(rules).max(floor) + 1)
 }
 
 fn union(into: &mut Vec<String>, more: &[String]) {
@@ -228,6 +232,7 @@ fn fill(rule: &mut Rule, draft: &RuleDraft) {
 /// 採った案を順に当てる。版を 1 つ上げ、`validate` を通ったときだけ返す。
 /// 固定のルールを変える案は、ここでは当てない(理由つきで採る手順は整える段の PR で足す)。
 pub fn apply(rules: &Rules, picked: &[&Proposal]) -> Result<Rules> {
+    let floor = max_number(rules);
     let mut next = rules.clone();
     for (index, proposal) in picked.iter().enumerate() {
         let label = format!("{} 件目の案({})", index + 1, proposal.op.label());
@@ -242,7 +247,7 @@ pub fn apply(rules: &Rules, picked: &[&Proposal]) -> Result<Rules> {
             Op::Add => {
                 let draft = proposal.rule.as_ref().expect("check で確かめた");
                 let mut rule = Rule {
-                    id: next_id(&next),
+                    id: next_id(&next, floor),
                     title: String::new(),
                     instead: String::new(),
                     reason: String::new(),
@@ -575,6 +580,9 @@ impl ClaudeCli {
                         draft.dropped.push(reason);
                     } else if proposal.touches_pinned(rules) {
                         draft.dropped.push("固定のルールを変える案".into());
+                    } else if let Err(error) = apply(rules, &[&proposal]) {
+                        // 単独でも当てられない案(ルールの数・長さの上限など)は、採る前に捨てる。
+                        draft.dropped.push(format!("当てられない案({error})"));
                     } else if draft.proposals.len() >= MAX_PROPOSALS {
                         draft.dropped.push("案の数の上限を超えた".into());
                     } else {
@@ -817,10 +825,35 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_id_is_not_reused_by_a_later_proposal_in_the_same_batch() {
+        let rules = rules();
+        let mut rules = rules;
+        rules.rules.retain(|rule| rule.id != "R03");
+        let error = apply(
+            &rules,
+            &[
+                &proposal(Op::Remove, &["R02"]),
+                &proposal(Op::Add, &[]),
+                &proposal(Op::Rewrite, &["R02"]),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("見つからない"), "{error}");
+        let ok = apply(
+            &rules,
+            &[&proposal(Op::Remove, &["R02"]), &proposal(Op::Add, &[])],
+        )
+        .unwrap();
+        assert_eq!(ok.rules.last().unwrap().id, "R03");
+    }
+
+    #[test]
     fn next_id_skips_over_gaps_and_odd_ids() {
         let mut rules = rules();
         rules.rules[1].id = "R09".into();
         rules.rules[2].id = "memo".into();
-        assert_eq!(next_id(&rules), "R10");
+        assert_eq!(next_id(&rules, 0), "R10");
+        assert_eq!(next_id(&rules, 12), "R13");
     }
 }

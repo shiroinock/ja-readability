@@ -226,12 +226,30 @@ impl Rules {
     /// 検査して、いまの rules.json を `backups/` に残してから置き換える。
     /// 置き換え前に別の手で変わっていたら置き換えない。バックアップの置き場を返す。
     pub fn replace(&self, dirs: &Dirs, now: DateTime<Local>) -> Result<Option<PathBuf>> {
+        self.replace_expecting(dirs, now, None)
+    }
+
+    /// `replace` の前に、いまの rules.json の版が `expected` であることを確かめる
+    /// (読んでから置くまでの間に、別の取り込みが入っていないこと)。
+    pub fn replace_expecting(
+        &self,
+        dirs: &Dirs,
+        now: DateTime<Local>,
+        expected: Option<u32>,
+    ) -> Result<Option<PathBuf>> {
         let json = self.validated_json()?;
         let path = dirs.rules_file();
         let Some(previous) = read_optional(&path)? else {
             write_new_atomic(&path, &json).context("rules.json を作れません")?;
             return Ok(None);
         };
+        if let Some(expected) = expected {
+            let current = Self::parse(&path, &previous)?.version;
+            ensure!(
+                current == expected,
+                "rules.json の版が変わりました(読んだとき {expected} / いま {current})。案を作り直してください"
+            );
+        }
         let saved = backup(&dirs.backups(), "rules.json", &backup_stamp(now), &previous)?;
         ensure!(
             read_optional(&path)?.as_deref() == Some(previous.as_slice()),
@@ -382,6 +400,25 @@ pub(crate) mod tests {
         assert_eq!(Rules::load(&dirs).unwrap().unwrap().version, next.version);
         let before: Rules = serde_json::from_slice(&std::fs::read(saved).unwrap()).unwrap();
         assert_eq!(before, rules);
+    }
+
+    #[test]
+    fn replace_expecting_refuses_when_the_version_changed_after_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        let rules = sample();
+        rules.replace(&dirs, fixed_time()).unwrap();
+        let mut other = rules.clone();
+        other.version += 1;
+        other.replace(&dirs, fixed_time()).unwrap();
+        let mut stale = rules.clone();
+        stale.version += 1;
+        let error = stale
+            .replace_expecting(&dirs, fixed_time(), Some(rules.version))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("版が変わりました"), "{error}");
+        assert_eq!(Rules::load(&dirs).unwrap().unwrap(), other);
     }
 
     #[test]

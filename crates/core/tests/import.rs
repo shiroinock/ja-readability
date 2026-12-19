@@ -331,3 +331,24 @@ fn cancelling_the_parent_handle_stops_every_running_call() {
             .all(|(_, result)| matches!(result, Err(BackendError::Cancelled)))
     );
 }
+
+#[test]
+fn a_proposal_that_cannot_fit_the_budget_is_dropped_when_drafting() {
+    let fixture = Fixture::new(&reply(json!([
+        {"op": "add", "rule": good_rule(), "why": "上限を超える"},
+        {"op": "addExample", "targets": ["R01"],
+         "example": {"bad": "上記のとおり", "good": "PR #41 のとおり"}, "why": "入る"},
+    ])));
+    let mut rules = rules();
+    rules.budget.max_rules = 2;
+    let draft = fixture
+        .cli()
+        .draft_proposals(
+            &DraftRequest::new(&finding("2026-01-02-0002"), &rules),
+            &rules,
+        )
+        .unwrap();
+    assert_eq!(draft.proposals.len(), 1);
+    assert_eq!(draft.proposals[0].op, Op::AddExample);
+    assert!(draft.dropped[0].contains("maxRules"), "{:?}", draft.dropped);
+}

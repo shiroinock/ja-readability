@@ -302,6 +302,7 @@ pub fn checks() -> crate::checks::Report {
             tags: Vec::new(),
             pinned: false,
             from: Vec::new(),
+            test_examples: Vec::new(),
             extra: Default::default(),
         })
         .collect();

@@ -9,6 +9,7 @@
 //! - `rewrite`: 指摘のコメントから直し案を頼み、新しい版にする
 //! - `backend`・`claude_cli`: 直し案の入出力と Claude Code の呼び出し
 //! - `tags`: 確定のときのタグの案
+//! - `import`: 確定した指摘からのルールの案と、採った案の当て方
 //! - `judge`: 機械で判定できないルールの LLM の判定
 
 pub mod backend;
@@ -18,6 +19,7 @@ pub mod config;
 pub mod dirs;
 pub mod export;
 pub mod finding;
+pub mod import;
 pub mod inbox;
 pub mod judge;
 pub mod matrix;

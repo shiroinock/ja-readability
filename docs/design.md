@@ -173,6 +173,23 @@ claude -p --resume <transcript の写し> --fork-session --no-session-persistenc
 - LLM のルールは、他のルールの悪い例を判定しない(結果を使わないため)。自分の悪い例と、すべての良い例だけを聞く。
 - `--setting-sources user` なので、project と local の hook は動かない(user の hook は動く)。
 
+### ルールの案づくり(段 7 の続き。取り込みの PR-2)
+
+確定した指摘から、ルールの「案」を作り、採った案だけを `rules.json` に当てる。書き出しは段 5 のまま。
+
+- 呼び出し:タグの案と同じ形(元の会話を分岐しない・`--tools ""`・`--strict-mcp-config`・`--setting-sources user`・`--no-session-persistence`・JSON Schema)。モデルは Sonnet。指摘 1 件につき 1 回、同時に 3 件まで。1 件の失敗で、ほかの指摘は止めない。
+- 渡す物:元の本文、すべての版のコメントと Claude の答え、最後の版の本文、今のルールの一覧(id・title・instead・pinned)。
+- LLM は `rules.json` を書かない。「提案の一覧」(最大 3 件)を返し、アプリが機械で当てる。
+  `op` は `add`・`merge`・`rewrite`・`addExample`・`remove`。`targets` に対象の id、`rule` に新しい中身、`example` に例を入れる。
+  新しいルールの `id`(`R` の最大の番号 + 1)・`from`(もとの指摘)・`tags`(指摘のタグ)は LLM に決めさせない。
+  `check` は `llm` か作り込みの検査器の名前か `none` だけ(textlint は手で足す)。
+- 当てられない形の案(対象が無い・足りない項目・`reason` が一文でない・固定のルールを変える・上限を超える)は捨て、理由を出す。
+- 「例を足す」(`addExample`)は、ルールの `testExamples`(任意の項目)に入り、例の試験にだけ使う。`ja-readability.md` には書かない。
+  ルールは Claude に読ませる例を 1 組(`bad`・`good`)だけ持つため。`merge` では、まとめた元のルールの例が `testExamples` に移る。
+- 採る(`adopt`)と、`rules.json` の版を 1 つ上げ、元のファイルを `backups/` に残して置き換える。案ファイルの版と違えば採らない。
+  固定のルールを変える案は、この段では当てない(理由つきで採る手順は整える段で足す)。`remove` は既定では採らない(`--pick` で選ぶ)。
+- 案は保存しない(`--out` のファイルが手元に残るだけ)。
+
 ## 8. リポジトリの決まり
 
 - 公開のリポジトリなので、指摘・ルールの中身・会話の写し・非公開のリポジトリの名前と手元のパスは入れない。試験の例は作り物にする。

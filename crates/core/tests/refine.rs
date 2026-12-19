@@ -119,8 +119,8 @@ fn refines_with_a_fresh_toolless_call_and_records_the_needed_proposals() {
     }
     assert!(!args.iter().any(|arg| arg == "--resume"));
     let prompt = fixture.read("prompt");
-    assert!(prompt.contains("<rule id=\"R02\" pinned=\"false\" changed=\"true\""));
-    assert!(prompt.contains("<rule id=\"R03\" pinned=\"true\" changed=\"false\""));
+    assert!(prompt.contains("<rule id=\"R02\" check=\"none\" pinned=\"false\" changed=\"true\""));
+    assert!(prompt.contains("<rule id=\"R03\" check=\"none\" pinned=\"true\" changed=\"false\""));
     assert!(prompt.contains("<warning>R01.instead が長い</warning>"));
 }
 

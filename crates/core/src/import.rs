@@ -17,7 +17,7 @@ use crate::backend::BackendError;
 use crate::claude_cli::{ClaudeCli, StructuredRequest};
 use crate::finding::{Finding, Findings, Status};
 use crate::proc::CancelHandle;
-use crate::prompt::escape;
+use crate::prompt::{escape, escape_attr};
 use crate::rules::{Rule, Rules, TestExample, sentence_count};
 
 pub const IMPORT_MODEL: &str = "sonnet";
@@ -220,6 +220,14 @@ pub(crate) fn max_number(rules: &Rules) -> u32 {
         .filter_map(|rule| rule.id.strip_prefix('R')?.parse::<u32>().ok())
         .max()
         .unwrap_or(0)
+}
+
+/// プロンプトに見せる、ルールの検査の名前(`llm`・作り込みの名前・`none`)。
+pub(crate) fn check_label(rule: &Rule) -> String {
+    crate::check::Check::parse(rule.check.as_ref())
+        .name()
+        .unwrap_or("none")
+        .to_owned()
 }
 
 /// `floor` は、採り始める前の最大の番号。途中で落としたルールの番号を、あとの案で使い回さない。
@@ -525,6 +533,7 @@ struct DraftComment {
 #[derive(Clone, Debug)]
 struct RuleSummary {
     id: String,
+    check: String,
     title: String,
     instead: String,
     pinned: bool,
@@ -569,6 +578,7 @@ impl DraftRequest {
                 .iter()
                 .map(|rule| RuleSummary {
                     id: rule.id.clone(),
+                    check: check_label(rule),
                     title: rule.title.clone(),
                     instead: rule.instead.clone(),
                     pinned: rule.pinned,
@@ -607,8 +617,9 @@ impl DraftRequest {
         for rule in &self.rules {
             let _ = writeln!(
                 text,
-                "<rule id=\"{}\" pinned=\"{}\"><title>{}</title><instead>{}</instead></rule>",
-                escape(&rule.id),
+                "<rule id=\"{}\" check=\"{}\" pinned=\"{}\"><title>{}</title><instead>{}</instead></rule>",
+                escape_attr(&rule.id),
+                escape_attr(&rule.check),
                 rule.pinned,
                 escape(&rule.title),
                 escape(&rule.instead)

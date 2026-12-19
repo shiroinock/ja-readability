@@ -16,7 +16,9 @@ use serde_json::json;
 use crate::backend::BackendError;
 use crate::check::Hit;
 use crate::claude_cli::{ClaudeCli, StructuredRequest};
-use crate::import::{Draft, Op, Pick, Proposal, apply_lenient, max_number, next_id_after};
+use crate::import::{
+    Draft, Op, Pick, Proposal, apply_lenient, check_label, max_number, next_id_after,
+};
 use crate::matrix::MatrixReport;
 use crate::proc::CancelHandle;
 use crate::prompt::{escape, escape_attr};
@@ -212,8 +214,9 @@ impl RefineRequest {
         for rule in &self.after.rules {
             let _ = writeln!(
                 text,
-                "<rule id=\"{}\" pinned=\"{}\" changed=\"{}\" tags=\"{}\">\n<title>{}</title>\n<instead>{}</instead>\n<reason>{}</reason>\n<bad>{}</bad>\n<good>{}</good>\n</rule>",
+                "<rule id=\"{}\" check=\"{}\" pinned=\"{}\" changed=\"{}\" tags=\"{}\">\n<title>{}</title>\n<instead>{}</instead>\n<reason>{}</reason>\n<bad>{}</bad>\n<good>{}</good>\n</rule>",
                 escape_attr(&rule.id),
+                escape_attr(&check_label(rule)),
                 rule.pinned,
                 self.changed.contains(&rule.id),
                 escape_attr(&rule.tags.join(",")),

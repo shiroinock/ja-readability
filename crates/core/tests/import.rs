@@ -189,7 +189,7 @@ fn drafts_proposals_with_a_fresh_toolless_call_and_fills_in_the_finding() {
     assert!(prompt.contains("<original>\nそれを直しました。"));
     assert!(prompt.contains("<reply>関数名を補いました。</reply>"));
     assert!(prompt.contains("<revised>\nparseDate を直しました。"));
-    assert!(prompt.contains("<rule id=\"R02\" pinned=\"true\">"));
+    assert!(prompt.contains("<rule id=\"R02\" check=\"none\" pinned=\"true\">"));
 }
 
 #[test]

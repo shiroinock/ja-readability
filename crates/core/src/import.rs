@@ -312,17 +312,8 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
             Op::Rewrite => {
                 let at = find(&next, &proposal.targets[0]).expect("check で確かめた");
                 let rule = &mut next.rules[at];
-                // 言い換える前の例は、試験の例として残す(`check` はそのまま)。
-                let old = TestExample {
-                    bad: rule.bad.clone(),
-                    good: rule.good.clone(),
-                };
+                // 言い換える前の例は残さない(ぶつかりを解くために変えた例が、試験で落ち続けるため)。
                 fill(rule, proposal.rule.as_ref().expect("check で確かめた"));
-                if (old.bad != rule.bad || old.good != rule.good)
-                    && !rule.test_examples.contains(&old)
-                {
-                    rule.test_examples.push(old);
-                }
                 union(&mut rule.from, &proposal.from);
                 union(&mut rule.tags, &proposal.tags);
             }
@@ -347,19 +338,10 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
                     .map(|id| find(&next, id).expect("check で確かめた"))
                     .collect();
                 let mut merged = next.rules[positions[0]].clone();
-                let old = TestExample {
-                    bad: merged.bad.clone(),
-                    good: merged.good.clone(),
-                };
                 fill(
                     &mut merged,
                     proposal.rule.as_ref().expect("check で確かめた"),
                 );
-                if (old.bad != merged.bad || old.good != merged.good)
-                    && !merged.test_examples.contains(&old)
-                {
-                    merged.test_examples.push(old);
-                }
                 union(&mut merged.from, &proposal.from);
                 union(&mut merged.tags, &proposal.tags);
                 for &at in &positions[1..] {
@@ -395,6 +377,11 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
     Ok(next)
 }
 
+/// 案のファイルを、同じフォルダの一意の一時ファイルから置き換える(同名の別ファイルを壊さない)。
+pub fn write_json_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    crate::fsutil::write_atomic(path, bytes)
+}
+
 /// 固定のルールを変えて採った案と、その理由を `rules/changes.jsonl` に 1 行ずつ追記する。
 pub fn log_pinned_changes(
     dirs: &crate::dirs::Dirs,
@@ -402,16 +389,29 @@ pub fn log_pinned_changes(
     now: chrono::DateTime<chrono::Local>,
     entries: &[(usize, &Proposal, &str)],
 ) -> Result<()> {
-    use std::io::Write as _;
     if entries.is_empty() {
         return Ok(());
     }
-    let path = dirs.rules().join("changes.jsonl");
+    write_pinned_log(&open_pinned_log(dirs)?, version, now, entries)
+}
+
+/// 置き換えの前に、記録を書けることを確かめて開く(置き換えたあとに書けず、理由が残らないのを防ぐ)。
+pub fn open_pinned_log(dirs: &crate::dirs::Dirs) -> Result<std::fs::File> {
     std::fs::create_dir_all(dirs.rules())?;
-    let mut file = std::fs::OpenOptions::new()
+    Ok(std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)?;
+        .open(dirs.rules().join("changes.jsonl"))?)
+}
+
+pub fn write_pinned_log(
+    mut file: &std::fs::File,
+    version: u32,
+    now: chrono::DateTime<chrono::Local>,
+    entries: &[(usize, &Proposal, &str)],
+) -> Result<()> {
+    use std::io::Write as _;
+    let mut lines = String::new();
     for (number, proposal, reason) in entries {
         let line = json!({
             "version": version,
@@ -420,8 +420,10 @@ pub fn log_pinned_changes(
             "reason": reason,
             "change": proposal,
         });
-        writeln!(file, "{line}")?;
+        let _ = writeln!(lines, "{line}");
     }
+    file.write_all(lines.as_bytes())?;
+    file.flush()?;
     Ok(())
 }
 
@@ -828,9 +830,9 @@ mod tests {
         );
         assert_eq!(rule.from, ["2026-01-01-0001", "2026-01-02-0002"]);
         assert_eq!(rule.tags, ["指示語", "体言止め"]);
-        // 言い換えても検査は変わらず、前の例は試験の例に残る。
+        // 言い換えても検査は変わらない。前の例は残さない。
         assert_eq!(rule.check, Some(json!({"kind": "llm"})));
-        assert_eq!(rule.test_examples[0].bad, "上記を直した。");
+        assert!(rule.test_examples.is_empty());
         assert_eq!(rule.extra["note"], "手で書いた項目");
     }
 
@@ -853,9 +855,8 @@ mod tests {
             ["R01", "R03"]
         );
         let merged = &next.rules[0];
-        // 残る方の前の例と、まとめた元の例が、試験の例になる。
-        assert_eq!(merged.test_examples[0].bad, "上記を直した。");
-        assert_eq!(merged.test_examples[1].bad, "- A → B");
+        // まとめた元のルールの例が、試験の例になる。
+        assert_eq!(merged.test_examples[0].bad, "- A → B");
         assert_eq!(merged.from, ["2026-01-01-0001", "2026-01-02-0002"]);
         assert_eq!(merged.tags, ["指示語", "体言止め"]);
     }

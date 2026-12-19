@@ -81,6 +81,9 @@ pub struct Simulation {
 /// 固定のルールを変える案も、見せるために当てる(採るときに理由が要る)。
 pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
     let mut after = rules.clone();
+    // 途中の上限超過で案を飛ばさない(採る案の組で最後に収まればよい)。上限は最後に戻して、警告に出す。
+    after.budget.max_rules = usize::MAX;
+    after.budget.max_chars = usize::MAX;
     let mut out = Vec::with_capacity(proposals.len());
     let mut notes = Vec::new();
     let mut changed_by: HashMap<String, Vec<usize>> = HashMap::new();
@@ -113,6 +116,7 @@ pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
         }
         out.push(proposal);
     }
+    after.budget = rules.budget.clone();
     Simulation {
         after,
         proposals: out,
@@ -468,6 +472,22 @@ mod tests {
         assert_eq!(sim.changed_by["R04"], [1]);
         assert_eq!(sim.changed_by["R05"], [4]);
         assert_eq!(sim.notes.len(), 1, "{:?}", sim.notes);
+    }
+
+    #[test]
+    fn simulate_does_not_skip_a_proposal_for_a_budget_that_the_whole_set_meets() {
+        let mut rules = rules();
+        rules.rules.pop();
+        rules.budget.max_rules = 3;
+        let mut remove = add("x");
+        remove.op = Op::Remove;
+        remove.rule = None;
+        remove.targets = vec!["R01".into()];
+        // 2 件 + 2 つの追加は途中で 4 件になるが、落とす案を含めた最後は 3 件に収まる。
+        let sim = simulate(&rules, &[add("A"), add("B"), remove]);
+        assert!(sim.notes.is_empty(), "{:?}", sim.notes);
+        assert_eq!(sim.after.rules.len(), 3);
+        assert_eq!(sim.after.budget, rules.budget);
     }
 
     #[test]

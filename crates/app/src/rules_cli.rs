@@ -244,9 +244,8 @@ fn draft(
     }
     let mut json = serde_json::to_vec_pretty(&set)?;
     json.push(b'\n');
-    let temp = out.with_extension("json.tmp");
-    std::fs::write(&temp, json).with_context(|| format!("{} に書けません", temp.display()))?;
-    std::fs::rename(&temp, out).with_context(|| format!("{} に置けません", out.display()))?;
+    import::write_json_atomic(out, &json)
+        .with_context(|| format!("{} に書けません", out.display()))?;
     for (index, proposal) in set.proposals.iter().enumerate() {
         write_proposal(output, index + 1, proposal, &rules)?;
     }
@@ -374,6 +373,27 @@ fn adopt(
             proposal.op == import::Op::Remove
                 || (proposal.touches_pinned(&rules) && !reasons.contains_key(n))
         });
+        // 採らない案を前提にする案も、採らない。
+        let mut held = held;
+        let mut rest = rest;
+        loop {
+            let dependent: Vec<usize> = rest
+                .iter()
+                .copied()
+                .filter(|n| {
+                    set.proposals[n - 1]
+                        .needs
+                        .iter()
+                        .any(|need| held.contains(need))
+                })
+                .collect();
+            if dependent.is_empty() {
+                break;
+            }
+            rest.retain(|n| !dependent.contains(n));
+            held.extend(dependent);
+        }
+        held.sort_unstable();
         if !held.is_empty() {
             eprintln!(
                 "jr: --all では、落とす案と、理由の無い固定のルールを変える案を採りません(案 {held:?} は --pick で選びます)"
@@ -440,6 +460,12 @@ fn adopt(
         });
     }
     let next = import::apply_with(&rules, &picks)?;
+    // 理由の記録を書けることを、置き換える前に確かめる。
+    let log = if logged.is_empty() {
+        None
+    } else {
+        Some(import::open_pinned_log(dirs).context("rules/changes.jsonl を開けません")?)
+    };
     let backup = next.replace_expecting(dirs, now, Some(rules.version))?;
     for &n in &numbers {
         write_proposal(output, n, &set.proposals[n - 1], &rules)?;
@@ -454,11 +480,10 @@ fn adopt(
     if let Some(path) = backup {
         writeln!(output, "バックアップ: {}", path.display())?;
     }
-    if let Err(error) = import::log_pinned_changes(dirs, next.version, now, &logged) {
-        eprintln!(
-            "jr: 警告: 固定のルールを変えた理由を changes.jsonl に書けませんでした: {error:#}"
-        );
-    } else if !logged.is_empty() {
+    if let Some(log) = &log {
+        import::write_pinned_log(log, next.version, now, &logged).with_context(|| {
+            "rules.json は更新しましたが、固定のルールを変えた理由を changes.jsonl に書けませんでした。手で追記してください"
+        })?;
         writeln!(
             output,
             "固定のルールを変えた理由を {} に残した",
@@ -523,8 +548,34 @@ fn refine(
     } else {
         None
     };
-    let report = crate::checks::evaluate(dirs, &sim.after, None, judge_state.as_mut())?;
-    let mut refinement = r::refinement(&sim.after, &report, judge_state.is_some(), Vec::new());
+    let report = crate::checks::evaluate_unvalidated(dirs, &sim.after, None, judge_state.as_mut())?;
+    // 判定できなかった LLM のルールがあれば、判定を流したことにしない。
+    let unjudged: Vec<String> = report
+        .rules
+        .iter()
+        .filter(|row| {
+            row.check.as_deref() == Some("llm")
+                && row.status == ja_readability_core::matrix::CheckStatus::Unavailable
+        })
+        .map(|row| {
+            format!(
+                "{}({})",
+                row.rule_id,
+                row.reason.as_deref().unwrap_or("理由不明")
+            )
+        })
+        .collect();
+    if !unjudged.is_empty() && judge_state.is_some() {
+        let note = format!("LLM のルールを判定できなかった: {}", unjudged.join("、"));
+        eprintln!("jr: {note}");
+        notes.push(note);
+    }
+    let mut refinement = r::refinement(
+        &sim.after,
+        &report,
+        judge_state.is_some() && unjudged.is_empty(),
+        Vec::new(),
+    );
     let mut proposals = sim.proposals.clone();
     let existing = proposals.len();
     let cli = if no_llm {
@@ -570,9 +621,8 @@ fn refine(
     };
     let mut json = serde_json::to_vec_pretty(&refined)?;
     json.push(b'\n');
-    let temp = out.with_extension("json.tmp");
-    std::fs::write(&temp, json).with_context(|| format!("{} に書けません", temp.display()))?;
-    std::fs::rename(&temp, out).with_context(|| format!("{} に置けません", out.display()))?;
+    import::write_json_atomic(out, &json)
+        .with_context(|| format!("{} に書けません", out.display()))?;
 
     let usage = &refinement.usage;
     writeln!(

@@ -28,6 +28,16 @@ pub(crate) fn evaluate(
     judge: Option<&mut Judge>,
 ) -> Result<MatrixReport> {
     rules.validate()?;
+    evaluate_unvalidated(dirs, rules, cancel, judge)
+}
+
+/// `validate` を通らないルール(案を当てた、上限を超えた状態など)も試験する。
+pub(crate) fn evaluate_unvalidated(
+    dirs: &Dirs,
+    rules: &Rules,
+    cancel: Option<&CancelHandle>,
+    judge: Option<&mut Judge>,
+) -> Result<MatrixReport> {
     let config = Config::load(dirs)?;
     let path = std::env::var_os("PATH");
     let textlint = std::env::var_os("JR_TEXTLINT");

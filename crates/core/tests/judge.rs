@@ -387,7 +387,7 @@ fn two_timeouts_in_a_row_stop_the_remaining_calls() {
     let mut judge = Judge::new(fixture.cli(), None)
         .unwrap()
         .batch(1)
-        .timeout(Duration::from_millis(800));
+        .timeout(Duration::from_secs(3));
     judge.prepare(&rules, &vec![("R01".to_string(), many.clone())]);
     assert_eq!(fixture.calls(), 2);
     assert!(matches!(

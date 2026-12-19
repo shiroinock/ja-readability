@@ -273,9 +273,11 @@ fn refinements_depend_on_earlier_refinements_and_never_remove_each_others_basis(
     rules.rules.push(r04);
     let fixture = Fixture::new(&reply(json!([
         {"op": "rewrite", "targets": ["R04"], "rule": rule_draft(), "why": "R01 を取り込む"},
-        {"op": "remove", "targets": ["R01"], "basis": ["R04", "R04"], "why": "R04 に含まれる"},
+        {"op": "remove", "targets": ["R01"], "basis": ["R04", "R04", "R03"], "why": "R04 に含まれる"},
         // 互いに落とし合う案(元の書き方が残らなくなる)は、あとの方を捨てる。
         {"op": "remove", "targets": ["R02"], "basis": ["R01"], "why": "R01 に含まれる"},
+        // 前の案が頼っている R03 は、あとの案で変えない。
+        {"op": "rewrite", "targets": ["R03"], "basis": [], "rule": rule_draft(), "why": "別"},
     ])));
     let mut request = request(&rules);
     request.base = 3;
@@ -286,7 +288,8 @@ fn refinements_depend_on_earlier_refinements_and_never_remove_each_others_basis(
     assert_eq!(draft.proposals.len(), 2, "{:?}", draft.dropped);
     // 案 4(R04 の言い換え)が、案 5(R01 を落とす。R04 に頼る)の前提になる。同じ頼るルールは 1 つにまとまる。
     assert_eq!(draft.proposals[1].needs, [4]);
-    assert_eq!(draft.proposals[1].basis, ["R04"]);
+    assert_eq!(draft.proposals[1].basis, ["R04", "R03"]);
+    assert_eq!(draft.dropped.len(), 2, "{:?}", draft.dropped);
     assert!(
         draft
             .dropped

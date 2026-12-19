@@ -599,6 +599,7 @@ fn refine(
                     "jr: 警告: LLM の判定を流せません: {}",
                     format!("{error:#}").escape_debug()
                 );
+                notes.push(format!("LLM の判定を流せなかった({error:#})"));
                 None
             }
         }

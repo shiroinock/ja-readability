@@ -384,10 +384,11 @@ impl ClaudeCli {
                     .push("頼るルールが、別の整える案で消える".into());
                 continue;
             }
-            if vanishing.iter().any(|id| relied_here.contains(id)) {
+            // 前の整える案が頼っているルールは、あとの案で変えない(頼った前提が崩れるため)。
+            if proposal.targets.iter().any(|id| relied_here.contains(id)) {
                 draft
                     .dropped
-                    .push("別の整える案が頼っているルールを消す".into());
+                    .push("別の整える案が頼っているルールを変える".into());
                 continue;
             }
             let number = req.base + draft.proposals.len() + 1;

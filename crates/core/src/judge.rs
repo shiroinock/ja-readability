@@ -68,6 +68,8 @@ pub struct Judge {
     cancel: CancelHandle,
     model: String,
     cache: HashMap<String, Verdict>,
+    /// この実行で足した控え(上限を超えたときに残す分)。
+    fresh: std::collections::HashSet<String>,
     failed: HashMap<String, String>,
 }
 
@@ -86,6 +88,7 @@ impl Judge {
             cancel: CancelHandle::default(),
             model: JUDGE_MODEL.into(),
             cache,
+            fresh: std::collections::HashSet::new(),
             failed: HashMap::new(),
         })
     }
@@ -139,6 +142,7 @@ impl Judge {
                             let key = self.key(rule, text);
                             match verdict {
                                 Some(verdict) => {
+                                    self.fresh.insert(key.clone());
                                     self.cache.insert(key, verdict);
                                     changed = true;
                                 }
@@ -266,8 +270,9 @@ impl Judge {
     fn save_cache(&mut self) {
         let Some(path) = &self.cache_path else { return };
         if self.cache.len() > CACHE_LIMIT {
-            // 今回の分だけ残す余裕が無いので、全部捨てて作り直す。
-            self.cache.clear();
+            // 古い控えを捨てて、この実行で足した分だけ残す(読み出しはこの後も続く)。
+            let fresh = &self.fresh;
+            self.cache.retain(|key, _| fresh.contains(key));
         }
         let file = CacheFile {
             version: CACHE_VERSION,
@@ -375,10 +380,18 @@ fn hits(text: &str, verdict: &Verdict) -> Vec<Hit> {
         .iter()
         .filter(|quote| !quote.is_empty())
         .filter_map(|quote| {
-            let start = text.find(quote.as_str())?;
+            // プロンプトの本文は `<`・`>`・`&` を escape しているので、LLM の引用もそのままの形で来る。
+            let unescaped = quote
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
+            let (start, len) = text
+                .find(quote.as_str())
+                .map(|start| (start, quote.len()))
+                .or_else(|| text.find(&unescaped).map(|start| (start, unescaped.len())))?;
             Some(Hit {
                 start,
-                end: start + quote.len(),
+                end: start + len,
                 message: verdict.reason.clone(),
             })
         })
@@ -423,5 +436,9 @@ mod tests {
         let missing = hits(text, &verdict(true, &["存在しない引用"]));
         assert_eq!((missing[0].start, missing[0].end), (0, text.len()));
         assert!(hits(text, &verdict(false, &["この関数"])).is_empty());
+        // escape された形で返ってきた引用も、元の本文の位置に直す。
+        let code = "Vec<String> を返す。";
+        let found = hits(code, &verdict(true, &["Vec&lt;String&gt;"]));
+        assert_eq!((found[0].start, found[0].end), (0, "Vec<String>".len()));
     }
 }

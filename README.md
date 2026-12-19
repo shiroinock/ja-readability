@@ -97,7 +97,7 @@ jr rules export
 
 `llm` のルールは、`jr rules test --judge` を付けたときだけ、`claude` を呼んで判定します
 （呼ぶ回数を先に標準エラーに出します）。ルール 1 つにつき、本文を最大 20 件まとめて 1 回で聞き、
-答えは `$XDG_CACHE_HOME/ja-readability/judgements.json` に控えます。ルールの文やモデルが同じなら聞き直しません。
+答えは `$XDG_CACHE_HOME/ja-readability/judgements.json` に控えます。ルールの文やモデルが同じなら聞き直しません（控えには、判定した本文からの引用と理由が入ります）。
 `--judge` が無いとき、判定できない `llm` のルールは「検査できず」と表に出ます。
 
 英単語の検査では、`config.toml` の共通の許可リストも使います。

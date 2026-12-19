@@ -125,11 +125,12 @@ fn test_examples(
     output: &mut impl Write,
 ) -> Result<()> {
     let rules = load(dirs)?;
-    let mut judge = if judge {
+    let llm_inputs = matrix::llm_inputs(&rules, &Findings::new(dirs));
+    // LLM のルールが無ければ、claude を探さない。
+    let mut judge = if judge && !llm_inputs.is_empty() {
         let cli = ClaudeCli::from_dirs(dirs).context("claude を起動できません")?;
         let judge = Judge::new(cli, Some(dirs.cache.join("judgements.json")))?;
-        let inputs = matrix::llm_inputs(&rules, &Findings::new(dirs));
-        let plan = judge.plan(&rules, &inputs);
+        let plan = judge.plan(&rules, &llm_inputs);
         eprintln!(
             "jr: LLM の判定: claude を {} 回呼ぶ(本文 {} 件。控えにある {} 件は聞かない)",
             plan.calls, plan.pending, plan.cached

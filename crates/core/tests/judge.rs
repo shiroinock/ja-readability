@@ -262,3 +262,29 @@ fn a_partial_answer_remembers_only_the_answered_texts() {
     ));
     assert_eq!(fixture.judge().plan(&rules, &inputs()).pending, 2);
 }
+
+#[test]
+fn a_cache_over_the_limit_keeps_this_runs_answers_in_memory_and_on_disk() {
+    let fixture = Fixture::new(&answer());
+    let junk: serde_json::Map<String, Value> = (0..20_001)
+        .map(|index| {
+            (
+                format!("junk-{index}"),
+                json!({"violated": false, "quotes": [], "reason": "古い控え"}),
+            )
+        })
+        .collect();
+    fs::create_dir_all(&fixture.dirs.cache).unwrap();
+    let path = fixture.dirs.cache.join("judgements.json");
+    fs::write(&path, json!({"version": 1, "entries": junk}).to_string()).unwrap();
+
+    let rules = rules();
+    let mut judge = fixture.judge();
+    judge.prepare(&rules, &inputs());
+    assert!(matches!(
+        judge.outcome(&rules.rules[0], "上記を直した。"),
+        Outcome::Hits(hits) if !hits.is_empty()
+    ));
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["entries"].as_object().unwrap().len(), 3);
+}

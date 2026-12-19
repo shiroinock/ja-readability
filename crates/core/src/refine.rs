@@ -16,11 +16,11 @@ use serde_json::json;
 use crate::backend::BackendError;
 use crate::check::Hit;
 use crate::claude_cli::{ClaudeCli, StructuredRequest};
-use crate::import::{Draft, Op, Pick, Proposal, apply_with, max_number, next_id_after};
+use crate::import::{Draft, Op, Pick, Proposal, apply_lenient, max_number, next_id_after};
 use crate::matrix::MatrixReport;
 use crate::proc::CancelHandle;
 use crate::prompt::{escape, escape_attr};
-use crate::rules::{Rule, Rules, render_markdown};
+use crate::rules::{Rules, render_markdown};
 
 pub const REFINE_MODEL: &str = "sonnet";
 pub const DEFAULT_REFINE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -81,9 +81,6 @@ pub struct Simulation {
 /// 固定のルールを変える案も、見せるために当てる(採るときに理由が要る)。
 pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
     let mut after = rules.clone();
-    // 途中の上限超過で案を飛ばさない(採る案の組で最後に収まればよい)。上限は最後に戻して、警告に出す。
-    after.budget.max_rules = usize::MAX;
-    after.budget.max_chars = usize::MAX;
     let mut out = Vec::with_capacity(proposals.len());
     let mut notes = Vec::new();
     let mut changed_by: HashMap<String, Vec<usize>> = HashMap::new();
@@ -101,7 +98,7 @@ pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
             proposal: &proposal,
             pinned_reason: Some("整える段の確かめ"),
         };
-        match apply_with(&after, &[pick]) {
+        match apply_lenient(&after, &[pick]) {
             Ok(mut next) => {
                 next.version = after.version;
                 for rule in &next.rules {
@@ -116,7 +113,6 @@ pub fn simulate(rules: &Rules, proposals: &[Proposal]) -> Simulation {
         }
         out.push(proposal);
     }
-    after.budget = rules.budget.clone();
     Simulation {
         after,
         proposals: out,
@@ -319,10 +315,6 @@ impl ClaudeCli {
             serde_json::from_value(value).map_err(|_| BackendError::NoStructuredOutput)?;
         let mut draft = Draft::default();
         let mut used: HashSet<String> = HashSet::new();
-        // 上限を超えている状態を縮めるのが仕事なので、案を 1 件ずつ確かめるときは上限を外す。
-        let mut relaxed = req.after.clone();
-        relaxed.budget.max_rules = usize::MAX;
-        relaxed.budget.max_chars = usize::MAX;
         for value in reply.proposals {
             let Ok(mut proposal) = serde_json::from_value::<Proposal>(value) else {
                 draft.dropped.push("案の形を読めない".into());
@@ -346,7 +338,8 @@ impl ClaudeCli {
                 proposal: &proposal,
                 pinned_reason: Some("整える段の確かめ"),
             };
-            if let Err(error) = apply_with(&relaxed, &[pick]) {
+            // 上限を超えた状態や、形に問題のあるルールが残っていても、案 1 件ずつの当て方は確かめる。
+            if let Err(error) = apply_lenient(&req.after, &[pick]) {
                 draft.dropped.push(format!("当てられない案({error})"));
                 continue;
             }
@@ -392,18 +385,6 @@ pub fn refinement(
         judged,
         notes,
     }
-}
-
-/// 固定のルールを変える案の、ルールの組を返す(表示と理由の要求に使う)。
-pub fn pinned_targets<'a>(rules: &'a Rules, proposal: &Proposal) -> Vec<&'a Rule> {
-    if !proposal.touches_pinned(rules) {
-        return Vec::new();
-    }
-    rules
-        .rules
-        .iter()
-        .filter(|rule| rule.pinned && proposal.targets.contains(&rule.id))
-        .collect()
 }
 
 #[cfg(test)]
@@ -495,6 +476,17 @@ mod tests {
     }
 
     #[test]
+    fn simulate_still_applies_proposals_when_an_existing_rule_has_a_form_problem() {
+        let mut rules = rules();
+        rules.rules[0].reason = "一つ目。二つ目。".into();
+        rules.rules[1].reason = "三つ目。四つ目。".into();
+        let sim = simulate(&rules, &[add("見出し")]);
+        assert!(sim.notes.is_empty(), "{:?}", sim.notes);
+        assert_eq!(sim.after.rules.len(), 4);
+        assert_eq!(form_warnings(&sim.after).len(), 2);
+    }
+
+    #[test]
     fn form_warnings_report_validate_errors_and_negative_endings() {
         let mut rules = rules();
         rules.rules[0].instead = "指示語を使用しない。".into();
@@ -559,16 +551,5 @@ mod tests {
             ("R02", "R01")
         );
         assert_eq!(other, 2);
-    }
-
-    #[test]
-    fn pinned_targets_name_the_pinned_rules_a_proposal_changes() {
-        let rules = rules();
-        let mut p = add("x");
-        p.op = Op::Rewrite;
-        p.targets = vec!["R03".into()];
-        assert_eq!(pinned_targets(&rules, &p)[0].id, "R03");
-        p.targets = vec!["R01".into()];
-        assert!(pinned_targets(&rules, &p).is_empty());
     }
 }

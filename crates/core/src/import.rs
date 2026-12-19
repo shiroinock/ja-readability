@@ -244,27 +244,20 @@ fn fill(rule: &mut Rule, draft: &RuleDraft) {
 }
 
 /// 案を順に当てたときの、それぞれの案が固定のルールを変えるか(途中でまとめて固定になったルールも数える)。
-/// 当てられなくなった案以降は false(`apply_with` が理由を言う)。
 pub fn pinned_flags(rules: &Rules, proposals: &[&Proposal]) -> Vec<bool> {
     let mut cur = rules.clone();
-    let mut stopped = false;
     proposals
         .iter()
         .map(|proposal| {
-            if stopped {
-                return false;
-            }
             let flag = proposal.touches_pinned(&cur);
             let pick = Pick {
                 proposal,
                 pinned_reason: Some("確かめ"),
             };
-            match apply_with(&cur, &[pick]) {
-                Ok(mut next) => {
-                    next.version = cur.version;
-                    cur = next;
-                }
-                Err(_) => stopped = true,
+            // 上限や形では止めず、当てられない案は飛ばして続ける(`simulate` と同じ)。
+            if let Ok(mut next) = apply_lenient(&cur, &[pick]) {
+                next.version = cur.version;
+                cur = next;
             }
             flag
         })
@@ -293,6 +286,16 @@ pub fn apply(rules: &Rules, picked: &[&Proposal]) -> Result<Rules> {
 
 /// `apply` と同じ。固定のルールを変える案は、`pinned_reason` があるときだけ当てる。
 pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
+    apply_inner(rules, picked, true)
+}
+
+/// `apply_with` から、最後の `validate`(形・上限の確かめ)を省く。案を当てたあとの全体を整える段が、
+/// すでに形の問題のあるルールや、上限を超えた途中の状態でも、案を当てて見せるために使う。
+pub fn apply_lenient(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
+    apply_inner(rules, picked, false)
+}
+
+fn apply_inner(rules: &Rules, picked: &[Pick<'_>], validate: bool) -> Result<Rules> {
     let floor = max_number(rules);
     let mut next = rules.clone();
     for (index, pick) in picked.iter().enumerate() {
@@ -434,7 +437,9 @@ pub fn apply_with(rules: &Rules, picked: &[Pick<'_>]) -> Result<Rules> {
         }
     }
     next.version += 1;
-    next.validate()?;
+    if validate {
+        next.validate()?;
+    }
     Ok(next)
 }
 
@@ -444,18 +449,7 @@ pub fn write_json_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// 固定のルールを変えて採った案と、その理由を `rules/changes.jsonl` に 1 行ずつ追記する。
-pub fn log_pinned_changes(
-    dirs: &crate::dirs::Dirs,
-    version: u32,
-    now: chrono::DateTime<chrono::Local>,
-    entries: &[(usize, &Proposal, &str)],
-) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    write_pinned_log(&open_pinned_log(dirs)?, version, now, entries)
-}
-
+/// 置き換えの前に `open_pinned_log` で開き、置き換えたあとに `write_pinned_log` で書く。
 /// 置き換えの前に、記録を書けることを確かめて開く(置き換えたあとに書けず、理由が残らないのを防ぐ)。
 pub fn open_pinned_log(dirs: &crate::dirs::Dirs) -> Result<std::fs::File> {
     std::fs::create_dir_all(dirs.rules())?;
@@ -625,7 +619,7 @@ impl DraftRequest {
             text,
             "\n決まり\n\
              1. 案は 0〜{MAX_PROPOSALS} 件。一般に通用するルールにならない指摘(その場限りの事実の補い)は、案を出さない(proposals を空にする)。\n\
-             2. すでにあるルールが指摘を説明できるなら、新しいルールを足さず、そのルールに例を足す(addExample)か、言い換える(rewrite)。似たルールが複数あるときだけ merge。足す(add)のは、どれにも当てはまらないとき。\n\
+             2. すでにあるルールが指摘を説明できるなら、新しいルールを足さず、そのルールに例を足す(addExample)か、言い換える(rewrite)。似たルールが複数あるときだけ merge(検査の種類が同じルールだけ)。足す(add)のは、どれにも当てはまらないとき。\n\
              3. op は add・merge・rewrite・addExample・remove。add は targets を空にする。merge は 2 つ以上、rewrite・addExample・remove は 1 つの id を targets に入れる。rule は add・merge・rewrite で必須、example は addExample で必須。\n\
              4. ルールの instead は「〜する」の形で、代わりにどうするかを書く(「〜しない」で終えない)。reason は理由を一文で書く。title は短い見出し。\n\
              5. bad は元の本文から、good は直した本文から、短い一節(1〜2 文、改行なし)をそのまま写す。\n\
@@ -948,6 +942,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("検査が違う"), "{error}");
+    }
+
+    #[test]
+    fn pinned_flags_keep_going_past_a_budget_overflow_in_the_middle() {
+        let mut rules = rules();
+        rules.budget.max_rules = 3;
+        // 追加を 2 つ当てると 5 件になるが、最後の「固定のルールを落とす」案の判定は止めない。
+        let flags = pinned_flags(
+            &rules,
+            &[
+                &proposal(Op::Add, &[]),
+                &proposal(Op::Add, &[]),
+                &proposal(Op::Remove, &["R03"]),
+            ],
+        );
+        assert_eq!(flags, [false, false, true]);
     }
 
     #[test]

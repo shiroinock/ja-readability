@@ -207,7 +207,7 @@ fn draft(
     }
     writeln!(
         output,
-        "案 {} 件を {} に書いた。採るには `jr rules adopt {} --pick 1,2`",
+        "案 {} 件を {} に書いた。採るには `jr rules adopt {} --pick <番号>`(`--all` で全部)",
         set.proposals.len(),
         out.display(),
         out.display()

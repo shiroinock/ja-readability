@@ -8,6 +8,7 @@ mod confirm;
 #[cfg(any(feature = "capture", test))]
 mod examples;
 mod hook;
+mod import_flow;
 mod model;
 mod rules_cli;
 mod strings;

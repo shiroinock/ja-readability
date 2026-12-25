@@ -1,6 +1,7 @@
 mod annotate_view;
 mod checks_view;
 mod confirm_view;
+mod import_view;
 mod rewriting;
 
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,7 @@ use crate::{strings, watch};
 use annotate_view::{AnnotateView, BackToList, CancelRewrite, LeaveAction, OpenConfirmation};
 use checks_view::{CheckRunner, ChecksView};
 use confirm_view::{ConfirmEvent, ConfirmView, TagSuggester, claude_suggester};
+use import_view::{ImportRunner, ImportView};
 use rewriting::RewriteJob;
 
 pub fn window_size() -> Size<Pixels> {
@@ -113,6 +115,9 @@ pub struct FindingList {
     confirmation: Option<(Entity<ConfirmView>, Subscription)>,
     checks_page: Option<(Entity<ChecksView>, Subscription)>,
     check_runner: Option<CheckRunner>,
+    import_page: Option<(Entity<ImportView>, Subscription)>,
+    import_runner: Option<ImportRunner>,
+    import_target: Option<crate::import_flow::ExportTarget>,
     /// None ならタグの案を頼まない(見本と試験)。
     tag_suggester: Option<TagSuggester>,
     backend: Option<Arc<dyn Backend>>,
@@ -140,6 +145,7 @@ impl FindingList {
                     view.stop_all_rewrites(cx);
                     view.stop_suggestion(cx);
                     view.close_checks(cx);
+                    view.close_import(cx);
                 })
                 .ok();
             async {}
@@ -154,6 +160,7 @@ impl FindingList {
                     view.stop_all_rewrites(cx);
                     view.stop_suggestion(cx);
                     view.close_checks(cx);
+                    view.close_import(cx);
                 }
                 may_close
             })
@@ -328,6 +335,37 @@ impl FindingList {
         }
     }
 
+    fn open_import(&mut self, cx: &mut Context<Self>) {
+        if self.import_page.is_some() {
+            return;
+        }
+        let runner = self
+            .import_runner
+            .clone()
+            .unwrap_or_else(|| match &self.dirs {
+                Some(dirs) => import_view::claude_runner(dirs.clone()),
+                None => Arc::new(|_, _| Err(anyhow::anyhow!(strings::IMPORT_NO_RULES))),
+            });
+        let page =
+            cx.new(|_| ImportView::new(self.dirs.clone(), runner, self.import_target.clone()));
+        self.show_import(page, cx);
+    }
+
+    fn show_import(&mut self, page: Entity<ImportView>, cx: &mut Context<Self>) {
+        let back = cx.subscribe(&page, |view, _, _: &import_view::BackToList, cx| {
+            view.close_import(cx);
+        });
+        self.import_page = Some((page, back));
+        cx.notify();
+    }
+
+    fn close_import(&mut self, cx: &mut Context<Self>) {
+        if let Some((page, _)) = self.import_page.take() {
+            page.update(cx, ImportView::stop);
+            cx.notify();
+        }
+    }
+
     fn watch(
         dirs: Dirs,
         updates: async_channel::Receiver<watch::Update>,
@@ -435,6 +473,14 @@ impl FindingList {
         let mut view = Self::example(window, cx);
         let page = cx.new(|cx| ChecksView::example(crate::examples::checks(), cx));
         view.show_checks(page, cx);
+        view
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn example_import(scrolled: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::example(window, cx);
+        let page = cx.new(|cx| ImportView::example(scrolled, window, cx));
+        view.show_import(page, cx);
         view
     }
 
@@ -612,6 +658,9 @@ fn finding_row(row: Row<'_>, cx: &Context<FindingList>) -> impl IntoElement {
 
 impl Render for FindingList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((import, _)) = &self.import_page {
+            return import.clone().into_any_element();
+        }
         if let Some((checks, _)) = &self.checks_page {
             return checks.clone().into_any_element();
         }
@@ -699,6 +748,10 @@ impl Render for FindingList {
                                                 }),
                                             ))
                                         })
+                                        .child(div().id("open-import").debug_selector(|| "open-import".into())
+                                            .child(Button::new("import", strings::OPEN_IMPORT)
+                                                .variant(lievre_gpui::ui::button::Variant::Secondary)
+                                                .on_click(cx.listener(|view, _, _, cx| view.open_import(cx)))))
                                         .child(div().id("open-checks").debug_selector(|| "open-checks".into())
                                             .child(Button::new("checks", strings::OPEN_CHECKS)
                                                 .variant(lievre_gpui::ui::button::Variant::Secondary)

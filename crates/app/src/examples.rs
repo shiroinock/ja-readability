@@ -437,3 +437,200 @@ pub fn temporary_dirs(root: &std::path::Path) -> ja_readability_core::dirs::Dirs
         cache: root.join("cache"),
     }
 }
+
+/// 画面 05 の見本が使う、作り物の作業場所(rules.json・書き出し済みのファイル・案)。
+#[cfg(any(feature = "capture", test))]
+pub struct ImportWorkspace {
+    pub dirs: ja_readability_core::dirs::Dirs,
+    pub claude_dir: std::path::PathBuf,
+    pub rules: ja_readability_core::rules::Rules,
+    pub set: ja_readability_core::import::ProposalSet,
+}
+
+#[cfg(any(feature = "capture", test))]
+pub fn import_workspace() -> ImportWorkspace {
+    use ja_readability_core::dirs::Dirs;
+    use ja_readability_core::export;
+    use ja_readability_core::import::{Op, Proposal, ProposalSet, RuleDraft};
+    use ja_readability_core::refine::{Conflict, Refinement, Usage};
+    use ja_readability_core::rules::Rules;
+    use ja_readability_core::rules::TestExample;
+    use serde_json::json;
+
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "jr-import-example-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dirs = Dirs {
+        data: root.join("data"),
+        config: root.join("config"),
+        state: root.join("state"),
+        cache: root.join("cache"),
+    };
+    let claude_dir = root.join("claude");
+    for dir in [
+        &dirs.data,
+        &dirs.config,
+        &dirs.state,
+        &dirs.cache,
+        &claude_dir,
+    ] {
+        std::fs::create_dir_all(dir).expect("見本の作業場所を作れない");
+    }
+    let rule = |id: &str,
+                title: &str,
+                instead: &str,
+                reason: &str,
+                bad: &str,
+                good: &str,
+                check: serde_json::Value,
+                pinned: bool| {
+        json!({
+            "id": id, "title": title, "instead": instead, "reason": reason,
+            "bad": bad, "good": good, "check": check, "pinned": pinned
+        })
+    };
+    let rules: Rules = serde_json::from_value(json!({
+        "version": 7,
+        "budget": {"maxRules": 20, "maxChars": 6000},
+        "rules": [
+            rule("R01", "指示語は、指す先を名前で書く", "「これ」「上記」の代わりに、指す物の名前を書く。", "読み手が、指す先を探さずに済む。",
+                "この変更で、比べの見出しがずれなくなった。", "`parseDate` の変更で、見出しがずれなくなった。", json!({"kind":"llm"}), false),
+            rule("R02", "一文を短くする", "一文は 60 字までに分ける。", "長い文は、主語と述語の対応が追いにくい。",
+                "日付を受け取って、空なら失敗にして、そうでなければ解析して、結果を返し、呼び出し側が使えるようにした。", "日付を受け取る。空なら失敗にする。解析した結果を返す。", json!({"kind":"builtin","name":"sentence-length"}), false),
+            rule("R03", "定着したカタカナ語は訳さない", "定着した語は、そのまま使う。", "訳すと、かえって探しにくくなる。",
+                "コールバックを「呼び戻し関数」と書く。", "コールバックと書く。", json!({"kind":"llm"}), true),
+            rule("R04", "箇条書きを体言止めで終わらせない", "体言止めの代わりに、動詞で終える。", "名詞だけでは、した事か、する事かが分からない。",
+                "- 日付の検査", "- 日付を検査する。", json!({"kind":"llm"}), false),
+            rule("R05", "報告は何・なぜ・確認の順に書く", "最初に何をしたか、次に理由、最後に確認方法を書く。", "読み手が、確かめる所を迷わない。",
+                "試験を足した。", "`parseDate` の空入力を失敗にした。理由は呼び出し側の例外を減らすため。`cargo test` で確かめた。", json!({"kind":"llm"}), false),
+            rule("R06", "読点を適度に使う", "読点は一文に 3 つまでにする。", "読点が多いと、切れ目が分からなくなる。",
+                "日付、時刻、場所、名前、担当を選びます。", "日付と時刻を選びます。", json!({"kind":"builtin","name":"comma-count"}), false),
+        ]
+    }))
+    .expect("見本のルールを読めない");
+    rules
+        .replace(&dirs, chrono::Local::now())
+        .expect("見本の rules.json を置けない");
+    let plan = export::plan_with_default(&rules, &claude_dir, &dirs, None, Some(&claude_dir))
+        .expect("見本の書き出しを計画できない");
+    export::apply(&plan, chrono::Local::now()).expect("見本を書き出せない");
+
+    let draft =
+        |title: &str, instead: &str, reason: &str, bad: &str, good: &str, check: &str| RuleDraft {
+            title: title.into(),
+            instead: instead.into(),
+            reason: reason.into(),
+            bad: bad.into(),
+            good: good.into(),
+            check: check.into(),
+        };
+    let proposal = |op: Op,
+                    targets: &[&str],
+                    rule: Option<RuleDraft>,
+                    example: Option<TestExample>,
+                    why: &str,
+                    from: &[&str],
+                    tags: &[&str]| Proposal {
+        op,
+        targets: targets.iter().map(|id| (*id).into()).collect(),
+        rule,
+        example,
+        why: why.into(),
+        from: from.iter().map(|id| (*id).into()).collect(),
+        tags: tags.iter().map(|tag| (*tag).into()).collect(),
+        id: None,
+        needs: Vec::new(),
+        basis: Vec::new(),
+        refine: false,
+    };
+    let proposals = vec![
+        proposal(
+            Op::Add,
+            &[],
+            Some(draft(
+                "矢印だけの箇条書きにしない",
+                "「A → B」の代わりに、「A を B にした」と関係を動詞で書く。",
+                "矢印だけでは、置き換えたのか、変換したのかが分からない。",
+                "- 見出し → 最初から確保",
+                "- 見出しの段は、最初から高さを確保するようにした。",
+                "arrow-only-bullet",
+            )),
+            None,
+            "確定した指摘で、矢印だけの箇条書きが 2 件読みにくいと指摘された。",
+            &["2026-01-02-0001", "2026-01-02-0002"],
+            &["構成"],
+        ),
+        proposal(
+            Op::AddExample,
+            &["R01"],
+            None,
+            Some(TestExample {
+                bad: "上記の変更は次の PR に入れます。".into(),
+                good: "`parseDate` の変更は次の PR に入れます。".into(),
+            }),
+            "同じ指示語でも「上記」は、既存の悪い例にない形なので、試験の例に足す。",
+            &["2026-01-02-0001"],
+            &["指示語"],
+        ),
+        proposal(
+            Op::Rewrite,
+            &["R03"],
+            Some(draft(
+                "定着したカタカナ語は訳さない",
+                "ドキュメントや画面に出ている語は、そのまま使う。",
+                "訳すと、読み手が画面や資料の語と結び付けにくくなる。",
+                "コールバックを「呼び戻し関数」と書く。",
+                "コールバックと書く。",
+                "llm",
+            )),
+            None,
+            "「定着した」の基準が曖昧なので、画面や資料に出ている語、と言い換える。",
+            &["2026-01-02-0002"],
+            &["用語"],
+        ),
+        proposal(
+            Op::Remove,
+            &["R05"],
+            None,
+            None,
+            "直近 30 件の指摘で 0 件。ただし残すことを勧める。",
+            &["2026-01-02-0002"],
+            &[],
+        ),
+    ];
+    let set = ProposalSet {
+        version: ja_readability_core::import::SET_VERSION,
+        base_rules_version: rules.version,
+        created_at: "2026-01-02T10:00:00+09:00".into(),
+        proposals,
+        refined: Some(Refinement {
+            warnings: Vec::new(),
+            conflicts: vec![Conflict {
+                rule: "R06".into(),
+                example_of: "R07".into(),
+                text: "- 日付、時刻、場所、名前、担当を選ぶ。".into(),
+                check: "comma-count".into(),
+                hits: Vec::new(),
+            }],
+            other_failures: 0,
+            usage: Usage {
+                rules: 7,
+                max_rules: 20,
+                chars: 1800,
+                max_chars: 6000,
+            },
+            judged: false,
+            notes: Vec::new(),
+        }),
+    };
+    ImportWorkspace {
+        dirs,
+        claude_dir,
+        rules,
+        set,
+    }
+}

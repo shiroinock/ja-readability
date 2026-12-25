@@ -243,7 +243,7 @@ impl ImportView {
                 pending: 11,
             }),
         };
-        view.enter_review(outcome, Vec::new(), cx);
+        view.enter_review(outcome, Vec::new(), None, cx);
         // 見本は、固定のルールを変える案を採って、理由を書いた状態にする。
         view.toggle(3, true, cx);
         if let Phase::Review(review) = &view.phase {
@@ -295,6 +295,16 @@ impl ImportView {
                 let _ = send.send_blocking(runner(job, &cancel));
             });
         if let Err(error) = thread {
+            if refining && matches!(self.phase, Phase::Review(_)) {
+                let placeholder = Phase::Select {
+                    findings: Vec::new(),
+                    chosen: Vec::new(),
+                    error: None,
+                };
+                if let Phase::Review(review) = std::mem::replace(&mut self.phase, placeholder) {
+                    self.stash = Some(review);
+                }
+            }
             self.fail(error.to_string(), cx);
             return;
         }
@@ -366,17 +376,19 @@ impl ImportView {
     ) {
         match result {
             Ok(outcome) => {
-                self.stash = None;
-                self.enter_review(outcome, draft_notes, cx)
+                let carry = self.stash.take();
+                self.enter_review(outcome, draft_notes, carry, cx)
             }
             Err(error) => self.fail(format!("{error:#}"), cx),
         }
     }
 
+    /// `carry`: 整え直す前の案の画面。指摘から作った案の選びと理由は、そのまま引き継ぐ。
     fn enter_review(
         &mut self,
         outcome: Outcome,
         mut draft_notes: Vec<String>,
+        carry: Option<Box<Review>>,
         cx: &mut Context<Self>,
     ) {
         // 案づくりの経過は、最初の仕事の分だけ持ち、整え直しでも残す。
@@ -384,8 +396,16 @@ impl ImportView {
             draft_notes = outcome.notes.clone();
         }
         let count = outcome.set.proposals.len();
+        let kept = carry
+            .as_ref()
+            .map_or(0, |old| old.outcome.drafted.proposals.len().min(count));
         let reasons: Vec<Entity<Textarea>> = (0..count)
-            .map(|_| {
+            .map(|index| {
+                if index < kept
+                    && let Some(old) = &carry
+                {
+                    return old.reasons[index].clone();
+                }
                 cx.new(|cx| {
                     Textarea::new(strings::IMPORT_REASON_LABEL, cx)
                         .placeholder(strings::IMPORT_REASON_PLACEHOLDER)
@@ -408,6 +428,26 @@ impl ImportView {
         let mut flags = vec![false; count];
         for n in picked {
             flags[n - 1] = true;
+        }
+        if let Some(old) = &carry {
+            flags[..kept].copy_from_slice(&old.picked[..kept]);
+            // 引き継いだ選びで前提の案が外れていれば、それを前提にする案も外す。
+            loop {
+                let mut changed = false;
+                for index in 0..count {
+                    let lacking = outcome.set.proposals[index]
+                        .needs
+                        .iter()
+                        .any(|need| (1..=count).contains(need) && !flags[need - 1]);
+                    if flags[index] && lacking {
+                        flags[index] = false;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
         self.phase = Phase::Review(Box::new(Review {
             outcome,
@@ -495,8 +535,7 @@ impl ImportView {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let diff =
-                    diff_model::diff(change.before.as_deref().unwrap_or(""), &change.after, 3);
+                let diff = trimmed_diff(change.before.as_deref().unwrap_or(""), &change.after);
                 (name, cx.new(|cx| UnifiedDiff::new(diff, cx)))
             })
             .collect();
@@ -657,6 +696,41 @@ fn select_phase(dirs: &Dirs) -> Phase {
             error: Some(format!("{error:#}")),
         },
     }
+}
+
+/// 先頭と末尾の共通の行を除いてから差分を取る(長いファイルへの追記で、全文を突き合わせない)。
+/// 文脈の 3 行は残し、行番号は元のファイルの番号に直す。
+fn trimmed_diff(before: &str, after: &str) -> diff_model::FileDiff {
+    const CONTEXT: usize = 3;
+    let old: Vec<&str> = before.split_inclusive('\n').collect();
+    let new: Vec<&str> = after.split_inclusive('\n').collect();
+    let limit = old.len().min(new.len());
+    let prefix = (0..limit).take_while(|&i| old[i] == new[i]).count();
+    let suffix = (0..limit - prefix)
+        .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+        .count();
+    let skip = prefix.saturating_sub(CONTEXT);
+    let tail = suffix.saturating_sub(CONTEXT);
+    if skip == 0 && tail == 0 {
+        return diff_model::diff(before, after, CONTEXT);
+    }
+    let old_middle: String = old[skip..old.len() - tail].concat();
+    let new_middle: String = new[skip..new.len() - tail].concat();
+    let mut diff = diff_model::diff(&old_middle, &new_middle, CONTEXT);
+    let shift = skip as u32;
+    for row in &mut diff.rows {
+        row.old = row.old.map(|line| line + shift);
+        row.new = row.new.map(|line| line + shift);
+    }
+    for hunk in &mut diff.hunks {
+        if hunk.old_start > 0 {
+            hunk.old_start += shift;
+        }
+        if hunk.new_start > 0 {
+            hunk.new_start += shift;
+        }
+    }
+    diff
 }
 
 fn check_label(check: &str) -> String {
@@ -835,6 +909,11 @@ impl ImportView {
             },
             None => (Vec::new(), Vec::new()),
         };
+        let chosen = findings
+            .iter()
+            .zip(chosen)
+            .map(|(finding, chosen)| chosen || self.last_chosen.contains(&finding.id))
+            .collect();
         self.phase = Phase::Select {
             findings,
             chosen,
@@ -1798,5 +1877,72 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{error:#}").contains("外した"));
+    }
+
+    #[test]
+    fn a_trimmed_diff_shows_the_same_changes_with_the_original_line_numbers() {
+        use diff_model::Kind;
+        let before: String = (1..=500).map(|n| format!("行 {n}\n")).collect();
+        let mut after = before.clone();
+        after.push_str("@~/.claude/ja-readability.md\n");
+        let full = diff_model::diff(&before, &after, 3);
+        let trimmed = trimmed_diff(&before, &after);
+        let changed = |diff: &diff_model::FileDiff| {
+            diff.rows
+                .iter()
+                .filter(|row| row.kind != Kind::Context)
+                .map(|row| (row.kind, row.old, row.new, row.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(changed(&trimmed), changed(&full));
+        assert!(trimmed.rows.len() < 10);
+        assert_eq!(trimmed.hunks[0].header(), full.hunks[0].header());
+        // 変わらないファイル・全部違うファイルも壊れない。
+        assert!(
+            trimmed_diff("a\n", "a\n")
+                .rows
+                .iter()
+                .all(|row| row.kind == Kind::Context)
+        );
+        assert_eq!(changed(&trimmed_diff("a\nb\n", "c\n")).len(), 3);
+    }
+
+    #[gpui::test]
+    fn a_successful_rejudge_keeps_the_picks_and_reasons_of_the_drafted_proposals(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| ImportView::example(false, window, cx));
+        cx.simulate_resize(super::super::window_size());
+        draw(cx);
+        view.update(cx, |view, cx| {
+            view.toggle(2, false, cx);
+            let Phase::Review(review) = std::mem::replace(
+                &mut view.phase,
+                Phase::Select {
+                    findings: Vec::new(),
+                    chosen: Vec::new(),
+                    error: None,
+                },
+            ) else {
+                panic!("案の画面ではありません")
+            };
+            let outcome = Outcome {
+                rules: review.outcome.rules.clone(),
+                drafted: review.outcome.drafted.clone(),
+                set: review.outcome.set.clone(),
+                notes: Vec::new(),
+                judge_plan: None,
+            };
+            view.stash = Some(review);
+            view.finish(Ok(outcome), Vec::new(), cx);
+        });
+        cx.read(|cx| {
+            let Phase::Review(review) = &view.read(cx).phase else {
+                panic!("案の画面ではありません")
+            };
+            assert_eq!(review.picked, [true, false, true, false]);
+            assert!(review.reasons[2].read(cx).text().contains("定着した"));
+        });
     }
 }

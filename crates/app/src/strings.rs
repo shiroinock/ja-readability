@@ -395,3 +395,7 @@ pub fn import_done(from: u32, to: u32) -> String {
 pub fn import_backup(path: &str) -> String {
     format!("バックアップ: {path}")
 }
+
+pub fn import_stale(id: &str) -> String {
+    format!("指摘 #{id}: 取り込み済みか確定でなくなったので外した")
+}

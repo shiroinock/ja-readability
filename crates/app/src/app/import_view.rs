@@ -60,6 +60,17 @@ pub(super) fn claude_runner(dirs: Dirs) -> ImportRunner {
         let mut notes = Vec::new();
         let (drafted, judge) = match job {
             Job::Draft(findings) => {
+                // 画面を開いたあとに取り込み済み・確定でなくなった指摘は、外す(新しい版のルールで調べ直す)。
+                let current = import::importable(&Findings::new(&dirs), &rules)?;
+                let mut usable = Vec::new();
+                for finding in findings {
+                    match current.iter().find(|now| now.id == finding.id) {
+                        Some(now) => usable.push(now.clone()),
+                        None => notes.push(strings::import_stale(&finding.id)),
+                    }
+                }
+                anyhow::ensure!(!usable.is_empty(), notes.join("\n"));
+                let findings = usable;
                 let drafted = flow::draft(&dirs, &rules, &findings, cancel)?;
                 for (id, reason) in &drafted.dropped {
                     notes.push(strings::import_dropped(id, reason));
@@ -159,7 +170,8 @@ struct Review {
 
 enum Preview {
     Nothing,
-    Blocked(String),
+    /// 当てられない・書き出せない。固定のルールを変える案の番号は、理由の欄のために残す。
+    Blocked(String, Vec<usize>),
     Ready(Box<Ready>),
 }
 
@@ -170,8 +182,8 @@ struct Ready {
     rules_usage: Option<(usize, usize, usize, usize)>,
     diffs: Vec<(String, Entity<UnifiedDiff>)>,
     warnings: Vec<String>,
-    /// 差分の文字(書き出す前に、承認した差分と同じか確かめる)。
-    diff_text: String,
+    /// 差分の元(書き出す前に、承認した差分と同じか確かめる)。
+    changes: Vec<ja_readability_core::export::FileChange>,
 }
 
 impl EventEmitter<BackToList> for ImportView {}
@@ -454,17 +466,17 @@ impl ImportView {
             .collect();
         let next = match import::apply_with(rules, &picks) {
             Ok(next) => next,
-            Err(error) => return Preview::Blocked(format!("{error:#}")),
+            Err(error) => return Preview::Blocked(format!("{error:#}"), pinned.clone()),
         };
         let Some(dirs) = self.dirs.as_ref() else {
-            return Preview::Blocked(strings::IMPORT_NO_RULES.into());
+            return Preview::Blocked(strings::IMPORT_NO_RULES.into(), pinned.clone());
         };
         let plan = match flow::export_plan(dirs, &next, self.target.as_ref()) {
             Ok(plan) => plan,
-            Err(error) => return Preview::Blocked(format!("{error:#}")),
+            Err(error) => return Preview::Blocked(format!("{error:#}"), pinned.clone()),
         };
         if let Err(error) = plan.check() {
-            return Preview::Blocked(format!("{error:#}"));
+            return Preview::Blocked(format!("{error:#}"), pinned.clone());
         }
         let usage = next.validate().ok().map(|usage| {
             (
@@ -494,7 +506,7 @@ impl ImportView {
             rules_usage: usage,
             diffs,
             warnings: plan.warnings().to_vec(),
-            diff_text: plan.diff(),
+            changes: plan.changes(),
         }))
     }
 
@@ -566,7 +578,7 @@ impl ImportView {
             let next = import::apply_with(&current, &picks)?;
             let plan = flow::export_plan(&dirs, &next, self.target.as_ref())?;
             plan.check()?;
-            anyhow::ensure!(plan.diff() == ready.diff_text, strings::IMPORT_STALE);
+            anyhow::ensure!(plan.changes() == ready.changes, strings::IMPORT_STALE);
             let logged: Vec<flow::Logged<'_>> = ready
                 .pinned
                 .iter()
@@ -748,7 +760,7 @@ impl ImportView {
                         (missing.is_empty(), None::<String>)
                     }
                     Preview::Nothing => (false, Some(strings::IMPORT_NOTHING_PICKED.into())),
-                    Preview::Blocked(_) => (false, None),
+                    Preview::Blocked(..) => (false, None),
                 };
                 div()
                     .flex()
@@ -980,7 +992,11 @@ impl ImportView {
         let proposal = &review.outcome.set.proposals[index];
         let rules = &review.outcome.rules;
         let picked = review.picked[index];
-        let pinned = ready.is_some_and(|ready| ready.pinned.contains(&n));
+        let pinned = match &review.preview {
+            Preview::Ready(ready) => ready.pinned.contains(&n),
+            Preview::Blocked(_, pinned) => pinned.contains(&n),
+            Preview::Nothing => false,
+        };
         // 採らない案も、固定のルールを変えるか(採ったとして)を見せる。
         // 採る案は、前の案を当てたあとの状態で決まる(`pinned`)。採らない案は、いまのルールで見る。
         let pinned_if_picked = if picked {
@@ -1299,7 +1315,7 @@ impl ImportView {
                 .debug_selector(|| "import-nothing".into())
                 .child(Text::new(strings::IMPORT_NOTHING_PICKED).muted())
                 .into_any_element(),
-            Preview::Blocked(reason) => div()
+            Preview::Blocked(reason, _) => div()
                 .id("import-blocked")
                 .debug_selector(|| "import-blocked".into())
                 .border_1()
@@ -1740,5 +1756,47 @@ mod tests {
                 assert_eq!(Rules::load(&dirs).unwrap().unwrap().version, 8);
             }
         });
+    }
+
+    #[gpui::test]
+    fn a_file_changed_after_the_preview_stops_the_approval(cx: &mut TestAppContext) {
+        setup(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| ImportView::example(false, window, cx));
+        cx.simulate_resize(super::super::window_size());
+        draw(cx);
+        let dirs = view.read_with(cx, |view, _| view.dirs.clone().unwrap());
+        let claude = view.read_with(cx, |view, _| view.target.clone().unwrap().claude_dir);
+        // 承認の前に、CLAUDE.md から読み込み行が消える(書き出す差分が、見せたものと変わる)。
+        let path = claude.join("CLAUDE.md");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("ja-readability.md")
+        );
+        std::fs::write(&path, "# 手で書いた行\n").unwrap();
+        click(cx, "import-approve");
+        assert!(cx.debug_bounds("import-commit-error").is_some());
+        assert_eq!(Rules::load(&dirs).unwrap().unwrap().version, 7);
+    }
+
+    #[test]
+    fn the_runner_drops_findings_that_are_no_longer_importable() {
+        let workspace = crate::examples::import_workspace();
+        let store = Findings::new(&workspace.dirs);
+        // 確定でなくなった(下書きに戻った)指摘は、画面が持っていた写しが確定でも外す。
+        let mut finding = crate::examples::finding(
+            "2026-01-02-0001",
+            ja_readability_core::finding::Status::Draft,
+            ja_readability_core::finding::Source::Chat,
+            "example-app",
+            "上記の変更は次の PR に入れます。",
+        );
+        store.save(&finding).unwrap();
+        finding.status = ja_readability_core::finding::Status::Confirmed;
+        let runner = claude_runner(workspace.dirs);
+        let error = runner(Job::Draft(vec![finding]), &CancelHandle::default())
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("外した"));
     }
 }

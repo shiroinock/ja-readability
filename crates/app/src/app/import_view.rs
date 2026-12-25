@@ -1742,7 +1742,7 @@ mod tests {
             let Phase::Select { chosen, .. } = &view.read(cx).phase else {
                 panic!("選びの画面ではありません")
             };
-            assert_eq!(chosen, &[true]);
+            assert_eq!(chosen, &[true, false]);
         });
         click(cx, "import-start");
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -1757,7 +1757,7 @@ mod tests {
             let Phase::Select { chosen, error, .. } = &view.read(cx).phase else {
                 panic!("選びの画面ではありません")
             };
-            assert_eq!(chosen, &[true]);
+            assert_eq!(chosen, &[true, false]);
             assert!(error.as_deref().unwrap().contains("起動できません"));
         });
         fail.store(false, std::sync::atomic::Ordering::SeqCst);

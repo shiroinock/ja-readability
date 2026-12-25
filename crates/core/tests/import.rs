@@ -189,7 +189,7 @@ fn drafts_proposals_with_a_fresh_toolless_call_and_fills_in_the_finding() {
     assert!(prompt.contains("<original>\nそれを直しました。"));
     assert!(prompt.contains("<reply>関数名を補いました。</reply>"));
     assert!(prompt.contains("<revised>\nparseDate を直しました。"));
-    assert!(prompt.contains("<rule id=\"R02\" pinned=\"true\">"));
+    assert!(prompt.contains("<rule id=\"R02\" check=\"none\" pinned=\"true\">"));
 }
 
 #[test]
@@ -217,7 +217,9 @@ fn drops_proposals_that_cannot_be_applied_and_keeps_the_rest() {
         .unwrap();
     assert_eq!(draft.proposals.len(), 3);
     assert_eq!(draft.dropped.len(), 7, "{:?}", draft.dropped);
-    assert!(draft.dropped.iter().any(|reason| reason.contains("固定")));
+    // 固定のルールを変える案は捨てず、採るときに理由を求める。
+    assert_eq!(draft.proposals[0].op, Op::Rewrite);
+    assert!(draft.proposals[0].touches_pinned(&rules));
     assert!(draft.dropped.iter().any(|reason| reason.contains("上限")));
 }
 

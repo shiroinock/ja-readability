@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local};
 use clap::{Subcommand, ValueEnum};
 use ja_readability_core::claude_cli::ClaudeCli;
@@ -51,9 +51,24 @@ pub enum Command {
         /// 採る案の番号(1 から。複数可)。
         #[arg(long, value_name = "N", value_delimiter = ',')]
         pick: Vec<usize>,
-        /// すべて採る。
+        /// すべて採る(落とす案と、理由の無い固定のルールを変える案は採らない)。
         #[arg(long, conflicts_with = "pick")]
         all: bool,
+        /// 固定のルールを変える案を採る理由。`番号=理由` の形で、案ごとに指定する。
+        #[arg(long = "reason", value_name = "N=理由")]
+        reasons: Vec<String>,
+    },
+    /// `draft` の案を、案を当てたルール全体で整える(形・ぶつかりの確かめと、まとめる・言い換える案)。
+    Refine {
+        proposals: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// LLM のルールの判定も流して、ぶつかりを見る(claude を呼ぶ)。
+        #[arg(long)]
+        judge: bool,
+        /// LLM に整える案を出させない(機械の確かめだけ)。
+        #[arg(long)]
+        no_llm: bool,
     },
     /// 差分を確認し、Claude Code の設定フォルダーにルールを書き出す。
     Export {
@@ -85,7 +100,22 @@ pub fn run(command: Command, dirs: &Dirs) -> Result<()> {
             proposals,
             pick,
             all,
-        } => adopt(dirs, &proposals, &pick, all, Local::now(), &mut output),
+            reasons,
+        } => adopt(
+            dirs,
+            &proposals,
+            &pick,
+            all,
+            &reasons,
+            Local::now(),
+            &mut output,
+        ),
+        Command::Refine {
+            proposals,
+            out,
+            judge,
+            no_llm,
+        } => refine(dirs, &proposals, &out, judge, no_llm, &mut output),
         Command::Export { claude_dir, yes } => {
             let default_dir = crate::claude_config_dir();
             let (dir, default_dir) = match claude_dir {
@@ -186,13 +216,17 @@ fn draft(
         base_rules_version: rules.version,
         created_at: Local::now().to_rfc3339(),
         proposals: Vec::new(),
+        refined: None,
     };
     let mut failed = 0;
     for (id, result) in results {
         match result {
             Ok(draft) => {
                 for reason in &draft.dropped {
-                    eprintln!("jr: 指摘 {id}: 当てられない案を捨てた({reason})");
+                    eprintln!(
+                        "jr: 指摘 {id}: 当てられない案を捨てた({})",
+                        reason.escape_debug()
+                    );
                 }
                 if draft.proposals.is_empty() {
                     writeln!(output, "指摘 {id}: 案なし")?;
@@ -201,7 +235,10 @@ fn draft(
             }
             Err(error) => {
                 failed += 1;
-                eprintln!("jr: 指摘 {id}: 案を作れなかった: {error}");
+                eprintln!(
+                    "jr: 指摘 {id}: 案を作れなかった: {}",
+                    error.to_string().escape_debug()
+                );
             }
         }
     }
@@ -213,11 +250,12 @@ fn draft(
     }
     let mut json = serde_json::to_vec_pretty(&set)?;
     json.push(b'\n');
-    let temp = out.with_extension("json.tmp");
-    std::fs::write(&temp, json).with_context(|| format!("{} に書けません", temp.display()))?;
-    std::fs::rename(&temp, out).with_context(|| format!("{} に置けません", out.display()))?;
+    import::write_json_atomic(out, &json)
+        .with_context(|| format!("{} に書けません", out.display()))?;
+    let proposals: Vec<&Proposal> = set.proposals.iter().collect();
+    let flags = import::pinned_flags(&rules, &proposals);
     for (index, proposal) in set.proposals.iter().enumerate() {
-        write_proposal(output, index + 1, proposal)?;
+        write_proposal(output, index + 1, proposal, flags[index])?;
     }
     writeln!(
         output,
@@ -242,7 +280,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((resolve(a), resolve(b)), (Some(a), Some(b)) if a == b)
 }
 
-fn write_proposal(output: &mut impl Write, n: usize, proposal: &Proposal) -> Result<()> {
+fn write_proposal(
+    output: &mut impl Write,
+    n: usize,
+    proposal: &Proposal,
+    pinned: bool,
+) -> Result<()> {
     // 案の文字は LLM が作るので、制御文字で画面を書き換えられないよう、すべて escape して出す。
     let show = |text: &str| text.escape_debug().to_string();
     write!(output, "{n}. {}", proposal.op.label())?;
@@ -250,9 +293,29 @@ fn write_proposal(output: &mut impl Write, n: usize, proposal: &Proposal) -> Res
         write!(output, " {}", show(&proposal.targets.join("・")))?;
     }
     if let Some(rule) = &proposal.rule {
-        write!(output, " 「{}」(検査 {})", show(&rule.title), rule.check)?;
+        if matches!(proposal.op, import::Op::Merge | import::Op::Rewrite) {
+            write!(output, " 「{}」(検査は今のまま)", show(&rule.title))?;
+        } else {
+            write!(output, " 「{}」(検査 {})", show(&rule.title), rule.check)?;
+        }
     }
     writeln!(output, "  指摘 {}", show(&proposal.from.join("・")))?;
+    if pinned {
+        writeln!(
+            output,
+            "   ※固定のルールを変える案です。採るには `--reason {n}=理由` が要ります"
+        )?;
+    }
+    if !proposal.basis.is_empty() {
+        writeln!(
+            output,
+            "   頼るルール: {}",
+            show(&proposal.basis.join("・"))
+        )?;
+    }
+    if !proposal.needs.is_empty() {
+        writeln!(output, "   前提の案: {:?}", proposal.needs)?;
+    }
     writeln!(output, "   理由: {}", show(&proposal.why))?;
     if let Some(rule) = &proposal.rule {
         writeln!(output, "   代わりに: {}", show(&rule.instead))?;
@@ -267,18 +330,53 @@ fn write_proposal(output: &mut impl Write, n: usize, proposal: &Proposal) -> Res
     Ok(())
 }
 
+fn read_set(file: &Path) -> Result<ProposalSet> {
+    let bytes = std::fs::read(file).with_context(|| format!("{} を読めません", file.display()))?;
+    let set: ProposalSet = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} の案を読めません", file.display()))?;
+    ensure!(set.version == import::SET_VERSION, "案の版が合いません");
+    Ok(set)
+}
+
+fn parse_reasons(
+    reasons: &[String],
+    count: usize,
+) -> Result<std::collections::HashMap<usize, String>> {
+    let mut map = std::collections::HashMap::new();
+    for item in reasons {
+        let (number, reason) = item
+            .split_once('=')
+            .with_context(|| format!("--reason は `番号=理由` の形で指定してください({item})"))?;
+        let number: usize = number
+            .trim()
+            .parse()
+            .with_context(|| format!("--reason の番号を読めません({item})"))?;
+        ensure!(
+            (1..=count).contains(&number),
+            "--reason の案 {number} はありません(1〜{count})"
+        );
+        ensure!(
+            !reason.trim().is_empty(),
+            "--reason の案 {number} の理由が空です"
+        );
+        ensure!(
+            map.insert(number, reason.trim().to_owned()).is_none(),
+            "--reason の案 {number} が重複しています"
+        );
+    }
+    Ok(map)
+}
+
 fn adopt(
     dirs: &Dirs,
     file: &Path,
     pick: &[usize],
     all: bool,
+    reasons: &[String],
     now: DateTime<Local>,
     output: &mut impl Write,
 ) -> Result<()> {
-    let bytes = std::fs::read(file).with_context(|| format!("{} を読めません", file.display()))?;
-    let set: ProposalSet = serde_json::from_slice(&bytes)
-        .with_context(|| format!("{} の案を読めません", file.display()))?;
-    ensure!(set.version == import::SET_VERSION, "案の版が合いません");
+    let set = read_set(file)?;
     let rules = load(dirs)?;
     ensure!(
         set.base_rules_version == rules.version,
@@ -286,13 +384,48 @@ fn adopt(
         set.base_rules_version,
         rules.version
     );
-    let numbers: Vec<usize> = if all {
-        // 落とす案は、番号で選んだときだけ採る。
-        let (removals, rest): (Vec<_>, Vec<_>) =
-            (1..=set.proposals.len()).partition(|n| set.proposals[n - 1].op == import::Op::Remove);
-        if !removals.is_empty() {
-            eprintln!("jr: --all では落とす案を採りません(案 {removals:?} は --pick で選びます)");
+    let reasons = parse_reasons(reasons, set.proposals.len())?;
+    let mut numbers: Vec<usize> = if all {
+        // 落とす案と、理由の無い固定のルールを変える案は、番号で選んだときだけ採る。
+        // 採らない案があると、あとの案の「固定か」も、前提の案も変わるので、動かなくなるまで繰り返す。
+        let mut held: Vec<usize> = (1..=set.proposals.len())
+            .filter(|n| set.proposals[n - 1].op == import::Op::Remove)
+            .collect();
+        let mut rest: Vec<usize> = (1..=set.proposals.len())
+            .filter(|n| !held.contains(n))
+            .collect();
+        loop {
+            let proposals: Vec<&Proposal> = rest.iter().map(|n| &set.proposals[n - 1]).collect();
+            let flags = import::pinned_flags(&rules, &proposals);
+            let next: Vec<usize> = rest
+                .iter()
+                .zip(&flags)
+                .filter(|(n, flag)| {
+                    (**flag && !reasons.contains_key(*n))
+                        || set.proposals[**n - 1]
+                            .needs
+                            .iter()
+                            .any(|need| held.contains(need))
+                })
+                .map(|(n, _)| *n)
+                .collect();
+            // 外すと、あとの案の「固定か」が変わるので、いちばん前の 1 件だけを外して、やり直す。
+            let Some(&first) = next.first() else {
+                break;
+            };
+            rest.retain(|n| *n != first);
+            held.push(first);
         }
+        held.sort_unstable();
+        if !held.is_empty() {
+            eprintln!(
+                "jr: --all では、落とす案と、理由の無い固定のルールを変える案を採りません(案 {held:?} は --pick で選びます)"
+            );
+        }
+        ensure!(
+            !rest.is_empty(),
+            "--all で採れる案がありません(--pick で番号を選んでください)"
+        );
         rest
     } else {
         pick.to_vec()
@@ -302,20 +435,97 @@ fn adopt(
         "--pick か --all で採る案を指定してください"
     );
     let mut seen = std::collections::HashSet::new();
-    let mut picked = Vec::new();
-    for n in numbers {
+    for n in &numbers {
         ensure!(
-            (1..=set.proposals.len()).contains(&n),
+            (1..=set.proposals.len()).contains(n),
             "案 {n} はありません(1〜{})",
             set.proposals.len()
         );
-        ensure!(seen.insert(n), "案 {n} が重複しています");
-        picked.push(&set.proposals[n - 1]);
+        ensure!(seen.insert(*n), "案 {n} が重複しています");
     }
-    let next = import::apply(&rules, &picked)?;
+    // 整える段の案は、前の案が作ったルールを対象にすることがある。順に当てるので番号順にし、
+    // 前の案も採っていることを確かめる。
+    numbers.sort_unstable();
+    for &n in &numbers {
+        for need in &set.proposals[n - 1].needs {
+            ensure!(
+                seen.contains(need),
+                "案 {n} は、案 {need} が作ったルールが対象です(案 {need} も採ってください)"
+            );
+        }
+    }
+    let proposals: Vec<&Proposal> = numbers.iter().map(|&n| &set.proposals[n - 1]).collect();
+    let flags = import::pinned_flags(&rules, &proposals);
+    let pinned_numbers: std::collections::HashSet<usize> = numbers
+        .iter()
+        .zip(&flags)
+        .filter(|(_, flag)| **flag)
+        .map(|(n, _)| *n)
+        .collect();
+    for n in reasons.keys() {
+        if all && !seen.contains(n) {
+            // `--all` が採らなかった案の理由は、使わない。
+            eprintln!("jr: --reason の案 {n} は、--all で採らないので使いません");
+            continue;
+        }
+        ensure!(
+            seen.contains(n),
+            "--reason の案 {n} は、採る案に入っていません"
+        );
+        ensure!(
+            pinned_numbers.contains(n),
+            "--reason の案 {n} は固定のルールを変えないので、理由は要りません"
+        );
+    }
+    let mut picks = Vec::new();
+    let mut logged = Vec::new();
+    for &n in &numbers {
+        let proposal = &set.proposals[n - 1];
+        let reason = reasons.get(&n).map(String::as_str);
+        if pinned_numbers.contains(&n) {
+            let Some(reason) = reason else {
+                bail!(
+                    "案 {n} は固定のルールを変えます。理由を `--reason {n}=理由` で指定してください"
+                );
+            };
+            logged.push((n, proposal, reason));
+        }
+        picks.push(import::Pick {
+            proposal,
+            pinned_reason: reason,
+        });
+    }
+    let next = import::apply_with(&rules, &picks)?;
+    // 理由の記録を書けることを、置き換える前に確かめる。
+    let log = if logged.is_empty() {
+        None
+    } else {
+        Some(import::open_pinned_log(dirs).context("rules/changes.jsonl を開けません")?)
+    };
     let backup = next.replace_expecting(dirs, now, Some(rules.version))?;
-    for (index, proposal) in picked.iter().enumerate() {
-        write_proposal(output, index + 1, proposal)?;
+    // 画面の出力が途中で閉じても理由が残るよう、置き換えた直後に書く。
+    let log_result = log.as_ref().map(|log| {
+        import::write_pinned_log(log, next.version, now, &logged).with_context(|| {
+            "rules.json は更新しましたが、固定のルールを変えた理由を changes.jsonl に書けませんでした。手で追記してください"
+        })
+    });
+    if let Some(Err(error)) = log_result {
+        if let Some(path) = &backup {
+            eprintln!("jr: バックアップ: {}", path.display());
+        }
+        for (n, _, reason) in &logged {
+            eprintln!("jr: 追記する理由: 案 {n} = {}", reason.escape_debug());
+        }
+        return Err(error);
+    }
+    for &n in &numbers {
+        write_proposal(
+            output,
+            n,
+            &set.proposals[n - 1],
+            // 採ったあとの要約なので、理由の案内は出さない。
+            false,
+        )?;
     }
     writeln!(
         output,
@@ -327,7 +537,208 @@ fn adopt(
     if let Some(path) = backup {
         writeln!(output, "バックアップ: {}", path.display())?;
     }
+    if log.is_some() {
+        writeln!(
+            output,
+            "固定のルールを変えた理由を {} に残した",
+            dirs.rules().join("changes.jsonl").display()
+        )?;
+    }
     writeln!(output, "書き出すには `jr rules export`")?;
+    Ok(())
+}
+
+fn refine(
+    dirs: &Dirs,
+    file: &Path,
+    out: &Path,
+    judge: bool,
+    no_llm: bool,
+    output: &mut impl Write,
+) -> Result<()> {
+    use ja_readability_core::refine as r;
+
+    let set = read_set(file)?;
+    let rules = load(dirs)?;
+    ensure!(
+        set.base_rules_version == rules.version,
+        "案を作ったあとに rules.json の版が変わりました(案 {} / いま {})。案を作り直してください",
+        set.base_rules_version,
+        rules.version
+    );
+    ensure!(
+        !same_file(out, &dirs.rules_file()),
+        "--out に rules.json は指定できません(別のファイルを指定してください)"
+    );
+    ensure!(
+        !same_file(out, file),
+        "--out に入力の案のファイルは指定できません(元の案が上書きされます)"
+    );
+    ensure!(
+        set.refined.is_none(),
+        "この案はすでに整えてあります(`draft` の案から整えてください)"
+    );
+    let findings = Findings::new(dirs);
+    let sim = r::simulate(&rules, &set.proposals);
+    let mut notes = sim.notes.clone();
+    let mut judge_state = if judge {
+        match ClaudeCli::from_dirs(dirs)
+            .map_err(anyhow::Error::from)
+            .and_then(|cli| Judge::new(cli, Some(dirs.cache.join("judgements.json"))))
+        {
+            Ok(judge) => {
+                let plan = judge.plan(&sim.after, &matrix::llm_inputs(&sim.after, &findings));
+                eprintln!(
+                    "jr: LLM の判定: claude を {} 回呼ぶ(本文 {} 件。控えにある {} 件は聞かない)",
+                    plan.calls, plan.pending, plan.cached
+                );
+                Some(judge)
+            }
+            Err(error) => {
+                eprintln!(
+                    "jr: 警告: LLM の判定を流せません: {}",
+                    format!("{error:#}").escape_debug()
+                );
+                notes.push(format!("LLM の判定を流せなかった({error:#})"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let report = crate::checks::evaluate_unvalidated(dirs, &sim.after, None, judge_state.as_mut())?;
+    // 判定できなかった LLM のルールがあれば、判定を流したことにしない。
+    let unjudged: Vec<String> = report
+        .rules
+        .iter()
+        .filter(|row| {
+            row.check.as_deref() == Some("llm")
+                && row.status == ja_readability_core::matrix::CheckStatus::Unavailable
+        })
+        .map(|row| {
+            format!(
+                "{}({})",
+                row.rule_id,
+                row.reason.as_deref().unwrap_or("理由不明")
+            )
+        })
+        .collect();
+    if !unjudged.is_empty() && judge_state.is_some() {
+        let note = format!("LLM のルールを判定できなかった: {}", unjudged.join("、"));
+        eprintln!("jr: {}", note.escape_debug());
+        notes.push(note);
+    }
+    let mut refinement = r::refinement(
+        &sim.after,
+        &report,
+        judge_state.is_some() && unjudged.is_empty(),
+        Vec::new(),
+    );
+    let mut proposals = sim.proposals.clone();
+    let existing = proposals.len();
+    let cli = if no_llm {
+        None
+    } else {
+        match ClaudeCli::from_dirs(dirs) {
+            Ok(cli) => Some(cli),
+            Err(error) => {
+                // 機械の確かめは、claude が無くても結果に残す。
+                eprintln!(
+                    "jr: 整える案を作れなかった: {}",
+                    error.to_string().escape_debug()
+                );
+                notes.push(format!("整える案を作れなかった({error})"));
+                None
+            }
+        }
+    };
+    if let Some(cli) = cli {
+        eprintln!("jr: 整える案: claude を 1 回呼ぶ");
+        let mut request = r::RefineRequest::new(
+            &sim.after,
+            &sim.changed_by,
+            &refinement.conflicts,
+            &refinement.warnings,
+        );
+        request.base = proposals.len();
+        match cli.refine_proposals(&request, &sim.changed_by) {
+            Ok(draft) => {
+                for reason in &draft.dropped {
+                    eprintln!(
+                        "jr: 当てられない整える案を捨てた({})",
+                        reason.escape_debug()
+                    );
+                    notes.push(format!("整える案を捨てた({reason})"));
+                }
+                proposals.extend(draft.proposals);
+            }
+            Err(error) => {
+                eprintln!(
+                    "jr: 整える案を作れなかった: {}",
+                    error.to_string().escape_debug()
+                );
+                notes.push(format!("整える案を作れなかった({error})"));
+            }
+        }
+    }
+    refinement.notes = notes;
+    let refined = ProposalSet {
+        proposals,
+        refined: Some(refinement.clone()),
+        ..set
+    };
+    let mut json = serde_json::to_vec_pretty(&refined)?;
+    json.push(b'\n');
+    import::write_json_atomic(out, &json)
+        .with_context(|| format!("{} に書けません", out.display()))?;
+
+    let usage = &refinement.usage;
+    writeln!(
+        output,
+        "案を当てたあと: ルール {} / {} 件、Markdown {} / {} 字",
+        usage.rules, usage.max_rules, usage.chars, usage.max_chars
+    )?;
+    for warning in &refinement.warnings {
+        writeln!(output, "形: {}", warning.escape_debug())?;
+    }
+    for conflict in &refinement.conflicts {
+        writeln!(
+            output,
+            "ぶつかり: {} の良い例「{}」が {}({})に引っかかる",
+            conflict.example_of,
+            conflict.text.escape_debug(),
+            conflict.rule,
+            conflict.check
+        )?;
+    }
+    if !refinement.judged {
+        writeln!(
+            output,
+            "LLM のルールのぶつかりは見ていません(--judge で流します)"
+        )?;
+    }
+    if refinement.other_failures > 0 {
+        writeln!(
+            output,
+            "ぶつかり以外の例の試験の不一致: {} 件(`jr rules test` で確かめます)",
+            refinement.other_failures
+        )?;
+    }
+    for note in &refinement.notes {
+        writeln!(output, "経過: {}", note.escape_debug())?;
+    }
+    let proposals: Vec<&Proposal> = refined.proposals.iter().collect();
+    let flags = import::pinned_flags(&rules, &proposals);
+    for (index, proposal) in refined.proposals.iter().enumerate().skip(existing) {
+        write_proposal(output, index + 1, proposal, flags[index])?;
+    }
+    writeln!(
+        output,
+        "整える案 {} 件を含めて {} に書いた。採るには `jr rules adopt {} --pick <番号>`",
+        refined.proposals.len() - existing,
+        out.display(),
+        out.display()
+    )?;
     Ok(())
 }
 
@@ -355,7 +766,10 @@ fn test_examples(
                 Some(judge)
             }
             Err(error) => {
-                eprintln!("jr: 警告: LLM の判定を流せません: {error:#}");
+                eprintln!(
+                    "jr: 警告: LLM の判定を流せません: {}",
+                    format!("{error:#}").escape_debug()
+                );
                 None
             }
         }

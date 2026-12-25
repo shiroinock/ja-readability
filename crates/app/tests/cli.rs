@@ -765,11 +765,611 @@ fn adopt_all_leaves_removals_and_draft_refuses_the_rules_file_as_output() {
         .output()
         .unwrap();
     assert_eq!(adopted.status.code(), Some(0), "{adopted:?}");
-    assert!(String::from_utf8_lossy(&adopted.stderr).contains("落とす案を採りません"));
+    assert!(
+        String::from_utf8_lossy(&adopted.stderr)
+            .contains("落とす案と、理由の無い固定のルールを変える案を採りません")
+    );
     let rules: Value = serde_json::from_slice(&fs::read(&rules_path).unwrap()).unwrap();
     assert_eq!(rules["rules"].as_array().unwrap().len(), 2);
     assert_eq!(
         rules["rules"][0]["testExamples"][0]["bad"],
         "それを直した。"
     );
+}
+
+#[test]
+fn refine_finds_conflicts_adds_refinements_and_adopt_respects_needs_and_pinned_reasons() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":2,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"英単語はコードの印で囲む","instead":"英単語は `` で囲んで書く。",
+             "reason":"識別子と地の文を見分けられる。","bad":"parseDate を使う。","good":"シードを決める。",
+             "check":{"kind":"builtin","name":"english-outside-code"}},
+            {"id":"R02","title":"カタカナ語は訳さない","instead":"定着した語はカタカナで書く。",
+             "reason":"訳すと読み手が戸惑う。","bad":"種を決める。","good":"シードを決める。","pinned":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    confirmed_finding(&env, "2026-01-02-0002");
+    let new_rule = |title: &str, bad: &str, good: &str| {
+        json!({"title": title, "instead": "動詞で書く。", "reason": "名詞だけでは分からない。",
+               "bad": bad, "good": good, "check": "english-outside-code"})
+    };
+    let bin = fake_claude(
+        &env,
+        &json!({"proposals": [
+            {"op": "add", "rule": new_rule("見出しは動詞で終える", "- date の修正", "- 日付を直した。"), "why": "新しい"},
+            {"op": "add", "rule": new_rule("別のルール", "- date", "- Seed を決める。"), "why": "別"}
+        ]}),
+    );
+    let proposals = env.path("proposals.json");
+    assert!(
+        env.jr()
+            .env("PATH", &bin)
+            .args(["rules", "draft", "--all", "--out"])
+            .arg(&proposals)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // 整える段: 機械の確かめだけ(LLM なし)。
+    let refined = env.path("refined.json");
+    let machine = env
+        .jr()
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--no-llm")
+        .arg("--out")
+        .arg(&refined)
+        .output()
+        .unwrap();
+    assert_eq!(machine.status.code(), Some(0), "{machine:?}");
+    let text = stdout(&machine);
+    assert!(text.contains("案を当てたあと: ルール 4 / 6 件"), "{text}");
+    assert!(
+        text.contains("ぶつかり: R04 の良い例「- Seed を決める。」が R01"),
+        "{text}"
+    );
+    let set: Value = serde_json::from_slice(&fs::read(&refined).unwrap()).unwrap();
+    assert_eq!(set["proposals"][0]["id"], "R03");
+    assert_eq!(set["proposals"][1]["id"], "R04");
+    assert_eq!(set["refined"]["usage"]["rules"], 4);
+    assert!(!set["refined"]["judged"].as_bool().unwrap());
+    // 入力の案のファイルは、出力に指定できない。
+    let overwrite = env
+        .jr()
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--no-llm")
+        .arg("--out")
+        .arg(&proposals)
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+    assert!(String::from_utf8_lossy(&overwrite.stderr).contains("元の案が上書きされます"));
+    // claude が無くても、機械の確かめは結果に残る。
+    let no_claude = env
+        .jr()
+        .env("PATH", env.path("empty"))
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--out")
+        .arg(env.path("no-claude.json"))
+        .output()
+        .unwrap();
+    assert_eq!(no_claude.status.code(), Some(0), "{no_claude:?}");
+    let kept: Value =
+        serde_json::from_slice(&fs::read(env.path("no-claude.json")).unwrap()).unwrap();
+    assert!(
+        kept["refined"]["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("整える案を作れなかった")
+    );
+    // 整えたものを、もう一度は整えない。
+    assert!(
+        !env.jr()
+            .args(["rules", "refine"])
+            .arg(&refined)
+            .arg("--no-llm")
+            .arg("--out")
+            .arg(env.path("again.json"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // LLM: R04 を作った案(2)を前提に、R04 を言い換え、固定の R02 も言い換える。
+    let bin = fake_claude(
+        &env,
+        &json!({"proposals": [
+            {"op": "rewrite", "targets": ["R04"],
+             "rule": {"title": "短くした", "instead": "動詞で書く。", "reason": "名詞だけでは分からない。",
+                      "bad": "- date", "good": "- シードを決める。", "check": "llm"},
+             "why": "ぶつかりを解く"},
+            {"op": "rewrite", "targets": ["R02"],
+             "rule": {"title": "カタカナ語は訳さずに書く", "instead": "定着した語はカタカナで書く。",
+                      "reason": "訳すと読み手が戸惑う。", "bad": "種を決める。", "good": "シードを決める。",
+                      "check": "llm"},
+             "why": "言い換える"}
+        ]}),
+    );
+    let with_llm = env
+        .jr()
+        .env("PATH", &bin)
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--out")
+        .arg(&refined)
+        .output()
+        .unwrap();
+    assert_eq!(with_llm.status.code(), Some(0), "{with_llm:?}");
+    assert!(String::from_utf8_lossy(&with_llm.stderr).contains("claude を 1 回呼ぶ"));
+    let set: Value = serde_json::from_slice(&fs::read(&refined).unwrap()).unwrap();
+    assert_eq!(set["proposals"].as_array().unwrap().len(), 4);
+    assert_eq!(set["proposals"][2]["needs"], json!([2]));
+    let rules_path = env.path("data/ja-readability/rules/rules.json");
+
+    // 案 3 は、案 2 が作ったルールが対象。案 2 を採らなければ採れない。
+    let missing = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&refined)
+        .args(["--pick", "3"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("案 2 も採ってください"));
+    // 固定のルールを変える案 4 は、理由が要る。
+    let no_reason = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&refined)
+        .args(["--pick", "4"])
+        .output()
+        .unwrap();
+    assert!(!no_reason.status.success());
+    assert!(String::from_utf8_lossy(&no_reason.stderr).contains("--reason 4=理由"));
+    // --all は、理由の無い固定のルールの案を採らない。
+    let all = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&refined)
+        .arg("--all")
+        .output()
+        .unwrap();
+    assert_eq!(all.status.code(), Some(0), "{all:?}");
+    assert!(String::from_utf8_lossy(&all.stderr).contains("案 [4]"));
+    let adopted: Value = serde_json::from_slice(&fs::read(&rules_path).unwrap()).unwrap();
+    assert_eq!(adopted["version"], 3);
+    assert_eq!(adopted["rules"][3]["title"], "短くした");
+    assert_eq!(adopted["rules"][1]["title"], "カタカナ語は訳さない");
+    assert!(!env.path("data/ja-readability/rules/changes.jsonl").exists());
+}
+
+#[test]
+fn adopting_a_pinned_change_with_a_reason_logs_it() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"カタカナ語は訳さない","instead":"定着した語はカタカナで書く。",
+             "reason":"訳すと読み手が戸惑う。","bad":"種を決める。","good":"シードを決める。","pinned":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    confirmed_finding(&env, "2026-01-02-0002");
+    let bin = fake_claude(
+        &env,
+        &json!({"proposals": [
+            {"op": "rewrite", "targets": ["R01"],
+             "rule": {"title": "カタカナ語は訳さずに書く", "instead": "定着した語はカタカナで書く。",
+                      "reason": "訳すと読み手が戸惑う。", "bad": "種を決める。", "good": "シードを決める。",
+                      "check": "llm"},
+             "why": "言い換える"}
+        ]}),
+    );
+    let proposals = env.path("proposals.json");
+    let draft = env
+        .jr()
+        .env("PATH", &bin)
+        .args(["rules", "draft", "--all", "--out"])
+        .arg(&proposals)
+        .output()
+        .unwrap();
+    assert_eq!(draft.status.code(), Some(0), "{draft:?}");
+    assert!(stdout(&draft).contains("固定のルールを変える案です"));
+    let adopted = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&proposals)
+        .args(["--pick", "1", "--reason", "1=言い回しを揃えるため"])
+        .output()
+        .unwrap();
+    assert_eq!(adopted.status.code(), Some(0), "{adopted:?}");
+    let log = fs::read_to_string(env.path("data/ja-readability/rules/changes.jsonl")).unwrap();
+    let line: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(line["reason"], "言い回しを揃えるため");
+    assert_eq!(line["version"], 2);
+    assert_eq!(line["proposal"], 1);
+    assert_eq!(line["change"]["targets"][0], "R01");
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"][0]["title"], "カタカナ語は訳さずに書く");
+    assert_eq!(rules["rules"][0]["pinned"], true);
+}
+
+#[test]
+fn refine_writes_through_a_unique_temp_file_reports_unjudged_rules_and_adopt_all_skips_dependents()
+{
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+             "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。",
+             "check":{"kind":"llm"}},
+            {"id":"R02","title":"カタカナ語は訳さない","instead":"定着した語はカタカナで書く。",
+             "reason":"訳すと読み手が戸惑う。","bad":"種を決める。","good":"シードを決める。","pinned":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let draft = |title: &str| {
+        json!({"title": title, "instead": "動詞で書く。", "reason": "名詞だけでは分からない。",
+               "bad": "- 日付の修正", "good": "- 日付を直した。", "check": "llm"})
+    };
+    let set = json!({"version": 1, "baseRulesVersion": 1, "createdAt": "2026-01-01T00:00:00+09:00",
+    "proposals": [
+        {"op": "merge", "targets": ["R01", "R02"], "rule": draft("まとめた"), "why": "重なる", "from": [], "tags": []},
+        {"op": "add", "rule": draft("独立した追加"), "why": "新しい", "from": ["2026-01-02-0002"], "tags": [], "id": "R03"},
+        {"op": "rewrite", "targets": ["R01"], "rule": draft("まとめたものを言い換える"), "why": "短く",
+         "from": [], "tags": [], "needs": [1]}
+    ]});
+    // `draft --out x.json.tmp` で作った案を、`refine x.json.tmp --out x.json` に渡しても、入力は壊れない。
+    let input = env.path("p.json.tmp");
+    fs::write(&input, set.to_string()).unwrap();
+    let out = env.path("p.json");
+    let bin = fake_claude(&env, &json!({"proposals": []}));
+    let refined = env
+        .jr()
+        .env("PATH", &bin)
+        .args(["rules", "refine"])
+        .arg(&input)
+        .args(["--judge", "--no-llm", "--out"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(refined.status.code(), Some(0), "{refined:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&input).unwrap()).unwrap(),
+        set
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    // 判定できなかった LLM のルールがあるので、判定を流したことにしない。
+    assert_eq!(saved["refined"]["judged"], false);
+    assert!(
+        saved["refined"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note
+                .as_str()
+                .unwrap()
+                .contains("LLM のルールを判定できなかった"))
+    );
+
+    // 理由の無い固定のルールの案(1)と、それを前提にする案(3)は、`--all` で採らない。独立した案(2)は採る。
+    let adopted = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&out)
+        .arg("--all")
+        .output()
+        .unwrap();
+    assert_eq!(adopted.status.code(), Some(0), "{adopted:?}");
+    assert!(String::from_utf8_lossy(&adopted.stderr).contains("案 [1, 3]"));
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 3);
+    assert_eq!(rules["rules"][2]["id"], "R03");
+}
+
+#[test]
+fn adopt_checks_that_the_reason_log_is_writable_before_replacing_rules() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"カタカナ語は訳さない","instead":"定着した語はカタカナで書く。",
+             "reason":"訳すと読み手が戸惑う。","bad":"種を決める。","good":"シードを決める。","pinned":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let set = env.path("p.json");
+    fs::write(
+        &set,
+        json!({"version": 1, "baseRulesVersion": 1, "createdAt": "2026-01-01T00:00:00+09:00",
+            "proposals": [{"op": "rewrite", "targets": ["R01"],
+                "rule": {"title": "言い換えた", "instead": "カタカナで書く。", "reason": "戸惑わないため。",
+                         "bad": "種を決める。", "good": "シードを決める。", "check": "llm"},
+                "why": "言い換える", "from": [], "tags": []}]})
+        .to_string(),
+    )
+    .unwrap();
+    // 記録の置き場所をふさぐ。
+    fs::create_dir_all(env.path("data/ja-readability/rules/changes.jsonl")).unwrap();
+    let output = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&set)
+        .args(["--pick", "1", "--reason", "1=理由"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["version"], 1);
+    assert_eq!(rules["rules"][0]["title"], "カタカナ語は訳さない");
+}
+
+#[test]
+fn adopt_all_follows_pinned_status_through_an_earlier_merge() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+             "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。"},
+            {"id":"R02","title":"カタカナ語は訳さない","instead":"定着した語はカタカナで書く。",
+             "reason":"訳すと読み手が戸惑う。","bad":"種を決める。","good":"シードを決める。","pinned":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let draft = |title: &str| {
+        json!({"title": title, "instead": "動詞で書く。", "reason": "名詞だけでは分からない。",
+               "bad": "- 日付の修正", "good": "- 日付を直した。", "check": "llm"})
+    };
+    let set = env.path("p.json");
+    fs::write(
+        &set,
+        json!({"version": 1, "baseRulesVersion": 1, "createdAt": "2026-01-01T00:00:00+09:00",
+        "proposals": [
+            {"op": "merge", "targets": ["R01", "R02"], "rule": draft("まとめた"), "why": "重なる",
+             "from": ["2026-01-02-0002"], "tags": []},
+            {"op": "rewrite", "targets": ["R01"], "rule": draft("言い換えた"), "why": "短く",
+             "from": [], "tags": [], "needs": [1]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // 案 1 の理由があっても、まとめて固定になった R01 を変える案 2 は、理由が無いので `--all` で採らない。
+    let adopted = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&set)
+        .args(["--all", "--reason", "1=重なるため"])
+        .output()
+        .unwrap();
+    assert_eq!(adopted.status.code(), Some(0), "{adopted:?}");
+    assert!(String::from_utf8_lossy(&adopted.stderr).contains("案 [2]"));
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(rules["rules"][0]["title"], "まとめた");
+    assert_eq!(rules["rules"][0]["pinned"], true);
+}
+
+#[test]
+fn a_refinement_that_relies_on_a_draft_rule_cannot_be_adopted_without_it() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+             "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let draft = json!({"title": "指示語は、指す先を名前で書く", "instead": "指す物の名前を書く。",
+        "reason": "名前が無いと、読み手は指す先を探し直す。", "bad": "これを直した。",
+        "good": "parseDate を直した。", "check": "llm"});
+    let proposals = env.path("p.json");
+    fs::write(
+        &proposals,
+        json!({"version": 1, "baseRulesVersion": 1, "createdAt": "2026-01-01T00:00:00+09:00",
+        "proposals": [
+            {"op": "add", "rule": draft, "why": "新しい", "from": ["2026-01-02-0002"], "tags": []}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // 整える段が「R01 は、案 1 が作る R04 に含まれる」として落とす案を出す。
+    let bin = fake_claude(
+        &env,
+        &json!({"proposals": [
+            {"op": "remove", "targets": ["R01"], "basis": ["R02"], "why": "R02 に含まれる"}
+        ]}),
+    );
+    let refined = env.path("refined.json");
+    let output = env
+        .jr()
+        .env("PATH", &bin)
+        .args(["rules", "refine"])
+        .arg(&proposals)
+        .arg("--out")
+        .arg(&refined)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let set: Value = serde_json::from_slice(&fs::read(&refined).unwrap()).unwrap();
+    assert_eq!(set["proposals"][1]["op"], "remove");
+    assert_eq!(set["proposals"][1]["basis"], json!(["R02"]));
+    assert_eq!(set["proposals"][1]["needs"], json!([1]));
+    // 案 2 だけ採ると、R02 が入らないまま R01 が消えるので、採らせない。
+    let alone = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&refined)
+        .args(["--pick", "2"])
+        .output()
+        .unwrap();
+    assert!(!alone.status.success());
+    assert!(String::from_utf8_lossy(&alone.stderr).contains("案 1 も採ってください"));
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
+    // 案 1 と 2 を一緒に採れば、通る。
+    let both = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&refined)
+        .args(["--pick", "1,2"])
+        .output()
+        .unwrap();
+    assert_eq!(both.status.code(), Some(0), "{both:?}");
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"][0]["id"], "R02");
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn adopt_all_drops_one_proposal_at_a_time_so_independent_ones_stay() {
+    let env = Env::new();
+    let rules_file = env.path("example-rules.json");
+    fs::write(
+        &rules_file,
+        json!({"version":1,"budget":{"maxRules":6,"maxChars":4000},"rules":[
+            {"id":"R01","title":"指示語は名前で書く","instead":"指す物の名前を書く。",
+             "reason":"指す先を探し直さずに済む。","bad":"上記を直した。","good":"parseDate を直した。"},
+            {"id":"R02","title":"カタカナ語は訳さない","instead":"定着した語はカタカナで書く。",
+             "reason":"訳すと読み手が戸惑う。","bad":"種を決める。","good":"シードを決める。","pinned":true}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        env.jr()
+            .args(["rules", "init", "--from"])
+            .arg(&rules_file)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let draft = |title: &str| {
+        json!({"title": title, "instead": "動詞で書く。", "reason": "名詞だけでは分からない。",
+               "bad": "- 日付の修正", "good": "- 日付を直した。", "check": "llm"})
+    };
+    let set = env.path("p.json");
+    fs::write(
+        &set,
+        json!({"version": 1, "baseRulesVersion": 1, "createdAt": "2026-01-01T00:00:00+09:00",
+            "proposals": [
+                {"op": "merge", "targets": ["R01", "R02"], "rule": draft("まとめた"), "why": "重なる",
+                 "from": ["2026-01-02-0001"], "tags": []},
+                {"op": "rewrite", "targets": ["R01"], "rule": draft("言い換えた"), "why": "別の指摘から",
+                 "from": ["2026-01-02-0002"], "tags": []}
+            ]})
+        .to_string(),
+    )
+    .unwrap();
+    // 案 1(固定をまとめる。理由なし)を外すと、案 2 の R01 は固定でなくなるので、案 2 は採る。
+    let adopted = env
+        .jr()
+        .args(["rules", "adopt"])
+        .arg(&set)
+        .arg("--all")
+        .output()
+        .unwrap();
+    assert_eq!(adopted.status.code(), Some(0), "{adopted:?}");
+    assert!(String::from_utf8_lossy(&adopted.stderr).contains("案 [1]"));
+    let rules: Value = serde_json::from_slice(
+        &fs::read(env.path("data/ja-readability/rules/rules.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rules["rules"][0]["title"], "言い換えた");
+    assert_eq!(rules["rules"].as_array().unwrap().len(), 2);
 }

@@ -189,3 +189,76 @@ fn project_and_local_hooks_do_not_run() {
         fs::read_to_string(&marker).unwrap_or_default()
     );
 }
+
+/// 整える段の呼び出しを確かめる: 内容が重なる 2 つのルールと、ぶつかりを渡す。
+#[test]
+#[ignore = "Claude Code の認証が要る。手で流す(JR_REAL_CLAUDE_IMPORT=1)"]
+fn real_claude_refines_and_hooks_do_not_run() {
+    use ja_readability_core::import::{Pick, apply_with};
+    use ja_readability_core::refine::{Conflict, RefineRequest};
+    use std::collections::HashMap;
+
+    if !enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = temp_dirs(temp.path());
+    let marker = temp.path().join("hook-ran");
+    let settings = json!({"hooks": {"UserPromptSubmit": [{ "hooks": [{ "type": "command",
+        "command": format!("echo ran >> {}", marker.display()) }] }]}});
+    let claude_dir = dirs.data.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(claude_dir.join("settings.json"), settings.to_string()).unwrap();
+
+    let mut rules = rules();
+    let more: Rules = serde_json::from_value(json!({
+        "version": 1, "budget": {"maxRules": 10, "maxChars": 6000},
+        "rules": [
+            {"id": "R04", "title": "「上記」「これ」を避ける",
+             "instead": "「上記」「これ」の代わりに、指す物の名前を書く。",
+             "reason": "指す先を探し直す手間を読み手にかけない。",
+             "bad": "これを直した。", "good": "parseDate を直した。", "check": {"kind": "llm"}},
+            {"id": "R05", "title": "箇条書きの各項目は文にする",
+             "instead": "各項目を、単独で読んでも意味が通る文にする。",
+             "reason": "名詞だけでは、した事かする事かが分からない。",
+             "bad": "- 日付の修正", "good": "- 日付のずれを直した。", "check": {"kind": "llm"}}
+        ]
+    }))
+    .unwrap();
+    rules.rules.extend(more.rules);
+    let conflicts = vec![Conflict {
+        rule: "R03".into(),
+        example_of: "R05".into(),
+        text: "- シードを決める。".into(),
+        check: "english-outside-code".into(),
+        hits: Vec::new(),
+    }];
+    let cli = ClaudeCli::from_dirs(&dirs).unwrap();
+    let request = RefineRequest::new(
+        &rules,
+        &HashMap::from([("R04".to_string(), vec![1])]),
+        &conflicts,
+        &[],
+    );
+    let draft = cli
+        .refine_proposals(&request, &HashMap::from([("R04".to_string(), vec![1])]))
+        .expect("整える案を作れる");
+    println!(
+        "整える案 {} 件、捨てた {:?}",
+        draft.proposals.len(),
+        draft.dropped
+    );
+    for proposal in &draft.proposals {
+        println!("{}", serde_json::to_string(proposal).unwrap());
+        let pick = Pick {
+            proposal,
+            pinned_reason: Some("確かめ"),
+        };
+        apply_with(&rules, &[pick]).expect("整える案は当てられる");
+    }
+    assert!(
+        !marker.exists(),
+        "project の hook が動いた: {}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+}

@@ -512,6 +512,27 @@ pub fn import_workspace() -> ImportWorkspace {
         ]
     }))
     .expect("見本のルールを読めない");
+    // 案のもとの指摘(確定済み)。無いと、書き出しが「反映の記録を付けられない」警告を出す。
+    let store = ja_readability_core::finding::Findings::new(&dirs);
+    for (id, body) in [
+        (
+            "2026-01-02-0001",
+            "上記の変更は次の PR に入れます。\n- 見出し → 最初から確保",
+        ),
+        (
+            "2026-01-02-0002",
+            "コールバックを「呼び戻し関数」と書いた。\n- 日付 → 予定",
+        ),
+    ] {
+        let finding = finding(
+            id,
+            ja_readability_core::finding::Status::Confirmed,
+            ja_readability_core::finding::Source::Chat,
+            "example-app",
+            body,
+        );
+        store.save(&finding).expect("見本の指摘を置けない");
+    }
     rules
         .replace(&dirs, chrono::Local::now())
         .expect("見本の rules.json を置けない");

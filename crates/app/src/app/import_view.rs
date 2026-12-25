@@ -119,6 +119,8 @@ pub(super) struct ImportView {
     scroll: gpui::ScrollHandle,
     /// 最後に案づくりへ渡した指摘(失敗して選びに戻ったとき、選びを残す)。
     last_chosen: Vec<String>,
+    /// 整え直している間、いまの案と選びを持っておく(失敗したら戻す)。
+    stash: Option<Box<Review>>,
 }
 
 enum Phase {
@@ -138,6 +140,8 @@ enum Phase {
     Done {
         message: String,
         notes: Vec<String>,
+        /// rules.json は置き換えたが、記録や書き出しが終わっていない。
+        problem: bool,
     },
 }
 
@@ -165,6 +169,7 @@ struct Ready {
     pinned: Vec<usize>,
     rules_usage: Option<(usize, usize, usize, usize)>,
     diffs: Vec<(String, Entity<UnifiedDiff>)>,
+    warnings: Vec<String>,
     /// 差分の文字(書き出す前に、承認した差分と同じか確かめる)。
     diff_text: String,
 }
@@ -192,6 +197,7 @@ impl ImportView {
             phase,
             scroll: Default::default(),
             last_chosen: Vec::new(),
+            stash: None,
         }
     }
 
@@ -212,6 +218,7 @@ impl ImportView {
             },
             scroll: Default::default(),
             last_chosen: Vec::new(),
+            stash: None,
         };
         let outcome = Outcome {
             rules: workspace.rules,
@@ -244,6 +251,7 @@ impl ImportView {
 
     /// 閉じるとき(窓を閉じる・一覧へ戻る)に、動いている仕事を止める。
     pub(super) fn stop(&mut self, _: &mut Context<Self>) {
+        self.stash = None;
         if matches!(self.phase, Phase::Working { .. }) {
             self.phase = Phase::Select {
                 findings: Vec::new(),
@@ -293,17 +301,29 @@ impl ImportView {
                 }
             }
         });
-        self.phase = Phase::Working {
-            started: Instant::now(),
-            refining,
-            _cancel: guard,
-            _complete: complete,
-            _timer: timer,
-        };
+        let previous = std::mem::replace(
+            &mut self.phase,
+            Phase::Working {
+                started: Instant::now(),
+                refining,
+                _cancel: guard,
+                _complete: complete,
+                _timer: timer,
+            },
+        );
+        if refining && let Phase::Review(review) = previous {
+            self.stash = Some(review);
+        }
         cx.notify();
     }
 
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        if let Some(mut review) = self.stash.take() {
+            review.error = Some(message);
+            self.phase = Phase::Review(review);
+            cx.notify();
+            return;
+        }
         let (findings, chosen) = match &self.dirs {
             Some(dirs) => match select_phase(dirs) {
                 Phase::Select {
@@ -333,7 +353,10 @@ impl ImportView {
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(outcome) => self.enter_review(outcome, draft_notes, cx),
+            Ok(outcome) => {
+                self.stash = None;
+                self.enter_review(outcome, draft_notes, cx)
+            }
             Err(error) => self.fail(format!("{error:#}"), cx),
         }
     }
@@ -470,6 +493,7 @@ impl ImportView {
             pinned,
             rules_usage: usage,
             diffs,
+            warnings: plan.warnings().to_vec(),
             diff_text: plan.diff(),
         }))
     }
@@ -511,7 +535,7 @@ impl ImportView {
         }
         let set = &review.outcome.set;
         let base = &review.outcome.rules;
-        let result = (|| -> Result<(String, Vec<String>, u32)> {
+        let result = (|| -> Result<(String, Vec<String>, bool)> {
             // 読んでから承認するまでの間に、rules.json が変わっていないことを確かめる。
             let current = Rules::load(&dirs)?.ok_or_else(|| anyhow!(strings::IMPORT_NO_RULES))?;
             anyhow::ensure!(
@@ -554,28 +578,45 @@ impl ImportView {
             if let Some(path) = &committed.backup {
                 notes.push(strings::import_backup(&path.display().to_string()));
             }
+            let mut problem = false;
             if let Some(error) = &committed.log_error {
+                // 入力した理由は、この画面を出ると消えるので、手で追記できるよう残す。
+                problem = true;
                 notes.push(format!("{error:#}"));
+                for (n, _, reason) in &logged {
+                    notes.push(format!("追記する理由: 案 {n} = {}", reason.escape_debug()));
+                }
+            }
+            for warning in plan.warnings() {
+                notes.push(warning.clone());
             }
             match export::apply(&plan, now) {
                 Ok(applied) => {
-                    notes.extend(applied.warnings);
+                    for warning in applied.warnings {
+                        if !plan.warnings().contains(&warning) {
+                            notes.push(warning);
+                        }
+                    }
                     Ok((
                         strings::import_done(current.version, next.version),
                         notes,
-                        next.version,
+                        problem,
                     ))
                 }
-                Err(error) => Err(anyhow!(
-                    "{} {error:#}\n{}",
-                    strings::IMPORT_PARTIAL,
-                    notes.join("\n")
-                )),
+                Err(error) => {
+                    notes.push(format!("{error:#}"));
+                    notes.push(strings::IMPORT_EXPORT_AGAIN.into());
+                    Ok((strings::IMPORT_PARTIAL.into(), notes, true))
+                }
             }
         })();
         match result {
-            Ok((message, notes, _)) => {
-                self.phase = Phase::Done { message, notes };
+            Ok((message, notes, problem)) => {
+                self.phase = Phase::Done {
+                    message,
+                    notes,
+                    problem,
+                };
             }
             Err(error) => {
                 if let Phase::Review(review) = &mut self.phase {
@@ -632,13 +673,10 @@ fn card_title(proposal: &Proposal, rules: &Rules) -> String {
     };
     match (&proposal.rule, proposal.op) {
         (Some(rule), Op::Merge) => format!("{}　{}", proposal.targets.join("・"), rule.title),
-        (Some(rule), Op::Rewrite) => format!(
-            "{}",
-            proposal
-                .targets
-                .first()
-                .map_or(rule.title.clone(), |id| format!("{id}　{}", rule.title))
-        ),
+        (Some(rule), Op::Rewrite) => proposal
+            .targets
+            .first()
+            .map_or(rule.title.clone(), |id| format!("{id}　{}", rule.title)),
         (Some(rule), _) => rule.title.clone(),
         (None, _) => proposal
             .targets
@@ -944,9 +982,12 @@ impl ImportView {
         let picked = review.picked[index];
         let pinned = ready.is_some_and(|ready| ready.pinned.contains(&n));
         // 採らない案も、固定のルールを変えるか(採ったとして)を見せる。
-        let pinned_if_picked = pinned
-            || (!picked && proposal.touches_pinned(rules)
-                || import::pinned_flags(rules, &[proposal])[0]);
+        // 採る案は、前の案を当てたあとの状態で決まる(`pinned`)。採らない案は、いまのルールで見る。
+        let pinned_if_picked = if picked {
+            pinned
+        } else {
+            proposal.touches_pinned(rules)
+        };
         let weak = cx.weak_entity();
         let mut meta = vec![strings::import_from(&proposal.from)];
         if let Some(rule) = &proposal.rule
@@ -1071,8 +1112,8 @@ impl ImportView {
         let cards: Vec<_> = (0..set.proposals.len())
             .map(|index| self.proposal_card(review, ready, index, cx))
             .collect();
-        let judge_note = refinement.is_some_and(|r| !r.judged)
-            && review.outcome.judge_plan.is_some_and(|plan| plan.calls > 0);
+        let judge_note =
+            refinement.is_some_and(|r| !r.judged) && review.outcome.judge_plan.is_some();
         div()
             .flex()
             .flex_col()
@@ -1288,6 +1329,25 @@ impl ImportView {
                                 ),
                         )
                     })
+                    .when(!ready.warnings.is_empty(), |block| {
+                        block.child(
+                            div()
+                                .id("import-plan-warnings")
+                                .debug_selector(|| "import-plan-warnings".into())
+                                .border_1()
+                                .border_color(hsla(palette.border))
+                                .rounded_md()
+                                .overflow_hidden()
+                                .child(
+                                    Banner::new(
+                                        "import-plan-warnings-banner",
+                                        strings::IMPORT_PLAN_WARNINGS,
+                                    )
+                                    .tone(Tone::Info)
+                                    .text(ready.warnings.join("\n")),
+                                ),
+                        )
+                    })
                     .when(ready.diffs.is_empty(), |block| {
                         block.child(Text::new(strings::IMPORT_DIFF_EMPTY).muted())
                     })
@@ -1355,7 +1415,11 @@ impl Render for ImportView {
                 let element = self.review_body(review, cx);
                 element
             }
-            Phase::Done { message, notes } => div()
+            Phase::Done {
+                message,
+                notes,
+                problem,
+            } => div()
                 .id("import-done")
                 .debug_selector(|| "import-done".into())
                 .border_1()
@@ -1363,14 +1427,25 @@ impl Render for ImportView {
                 .rounded_md()
                 .overflow_hidden()
                 .child(
-                    Banner::new("import-done-banner", strings::IMPORT_DONE)
-                        .tone(Tone::Success)
-                        .text(
-                            std::iter::once(message.clone())
-                                .chain(notes.iter().cloned())
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        ),
+                    Banner::new(
+                        "import-done-banner",
+                        if *problem {
+                            strings::IMPORT_PARTIAL
+                        } else {
+                            strings::IMPORT_DONE
+                        },
+                    )
+                    .tone(if *problem {
+                        Tone::Danger
+                    } else {
+                        Tone::Success
+                    })
+                    .text(
+                        std::iter::once(message.clone())
+                            .chain(notes.iter().cloned())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
                 )
                 .into_any_element(),
         };
@@ -1600,5 +1675,70 @@ mod tests {
         }
         assert!(cx.debug_bounds("import-notes").is_some());
         assert!(cx.debug_bounds("import-judge").is_some());
+    }
+
+    #[gpui::test]
+    fn a_failed_rejudge_returns_to_the_review_with_the_picks_and_reasons(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        setup(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| ImportView::example(false, window, cx));
+        cx.simulate_resize(super::super::window_size());
+        draw(cx);
+        view.update(cx, |view, cx| view.toggle(2, false, cx));
+        view.read_with(cx, |view, _| view.scroll.scroll_to_bottom());
+        draw(cx);
+        draw(cx);
+        click(cx, "import-judge");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cx.debug_bounds("import-commit-error").is_none() {
+            draw(cx);
+            if std::time::Instant::now() >= deadline {
+                cx.read(|cx| {
+                    let phase = match &view.read(cx).phase {
+                        Phase::Select { error, .. } => format!("select {error:?}"),
+                        Phase::Working { .. } => "working".into(),
+                        Phase::Review(r) => format!("review {:?}", r.error),
+                        Phase::Done { .. } => "done".into(),
+                    };
+                    panic!("失敗の表示 {phase}");
+                });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.read(|cx| {
+            let Phase::Review(review) = &view.read(cx).phase else {
+                panic!("案の画面に戻っていません")
+            };
+            assert_eq!(review.picked, [true, false, true, false]);
+            assert_eq!(
+                review.reasons[2].read(cx).text(),
+                "「定着した」の基準を、例を付けて書き足すため。ルールの狙いは変えない。"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_failed_export_after_the_rules_were_replaced_says_so(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        setup(cx);
+        let (view, cx) = cx.add_window_view(|window, cx| ImportView::example(false, window, cx));
+        cx.simulate_resize(super::super::window_size());
+        draw(cx);
+        let dirs = view.read_with(cx, |view, _| view.dirs.clone().unwrap());
+        let claude = view.read_with(cx, |view, _| view.target.clone().unwrap().claude_dir);
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o555)).unwrap();
+        click(cx, "import-approve");
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // 書き出せない環境(root など)では、成功する。この試験は書き出せなかった場合だけ確かめる。
+        cx.read(|cx| {
+            let Phase::Done { problem, notes, .. } = &view.read(cx).phase else {
+                panic!("終わりの画面ではありません")
+            };
+            if *problem {
+                assert!(notes.iter().any(|note| note.contains("jr rules export")));
+                assert_eq!(Rules::load(&dirs).unwrap().unwrap().version, 8);
+            }
+        });
     }
 }

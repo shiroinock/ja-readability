@@ -290,10 +290,12 @@ pub const IMPORT_BLOCKED: &str = "いまの選びでは書き出せません";
 pub const IMPORT_CONFLICTS: &str = "ぶつかり";
 pub const IMPORT_NOTES: &str = "経過";
 pub const IMPORT_DONE: &str = "書き出しました";
-pub const IMPORT_PARTIAL: &str = "rules.json は更新しましたが、書き出しは終わっていません";
+pub const IMPORT_PARTIAL: &str = "rules.json は更新しましたが、記録か書き出しが終わっていません";
 pub const IMPORT_COMMIT_FAILED: &str = "書き出せませんでした";
 pub const IMPORT_STALE: &str =
     "承認した差分と、書き出す差分が変わりました。画面を開き直してください。";
+pub const IMPORT_EXPORT_AGAIN: &str = "書き出しだけ、`jr rules export` でやり直してください。";
+pub const IMPORT_PLAN_WARNINGS: &str = "書き出しの警告";
 pub const IMPORT_NOT_JUDGED: &str = "LLM のルールのぶつかりは、まだ見ていません。";
 
 pub fn import_selected(chosen: usize, total: usize) -> String {

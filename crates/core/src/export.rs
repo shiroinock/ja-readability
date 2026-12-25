@@ -96,6 +96,15 @@ impl FilePlan {
     }
 }
 
+/// `Plan::changes` の 1 ファイル分。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: PathBuf,
+    /// 書き換え前の中身(新しく作るファイルは None)。
+    pub before: Option<String>,
+    pub after: String,
+}
+
 pub struct Plan {
     markdown_action: MarkdownAction,
     import_action: ImportAction,
@@ -147,6 +156,24 @@ impl Plan {
 
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// 書き換えるファイルごとの、前と後(画面の差分に使う)。変わらないファイルは含めない。
+    pub fn changes(&self) -> Vec<FileChange> {
+        [&self.markdown, &self.claude]
+            .into_iter()
+            .filter_map(|file| {
+                let after = file.replacement.as_ref()?;
+                (file.before.as_ref() != Some(after)).then(|| FileChange {
+                    path: file.path.clone(),
+                    before: file
+                        .before
+                        .as_ref()
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+                    after: String::from_utf8_lossy(after).into_owned(),
+                })
+            })
+            .collect()
     }
 
     pub fn diff(&self) -> String {
@@ -643,6 +670,11 @@ mod tests {
         assert_eq!(first.markdown_action(), MarkdownAction::Create);
         assert_eq!(first.import_action(), ImportAction::Append);
         assert!(first.diff().contains("+@~/.claude/ja-readability.md\n"));
+        let created = first.changes();
+        assert_eq!(created.len(), 2);
+        assert!(created.iter().all(|change| change.before.is_none()));
+        assert!(created[0].path.ends_with(MARKDOWN));
+        assert_eq!(created[0].after, render_markdown(&rules));
         assert!(!target.exists());
         let output = apply(&first, fixed_time()).unwrap();
         assert_eq!(output.written.len(), 3);
@@ -652,12 +684,19 @@ mod tests {
         assert_eq!(unchanged.import_action(), ImportAction::Ok);
         assert!(!unchanged.has_writes());
         assert!(unchanged.diff().is_empty());
+        assert!(unchanged.changes().is_empty());
         let original = fs::read(target.join(MARKDOWN)).unwrap();
         rules.version = 2;
         let next = plan(&rules, &target, &dirs, Some(temp.path())).unwrap();
         assert_eq!(next.markdown_action(), MarkdownAction::Replace);
         assert!(next.diff().contains("-<!-- ja-readability"));
         assert!(next.diff().contains("+<!-- ja-readability"));
+        let replaced = next.changes();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(
+            replaced[0].before.as_deref(),
+            Some(String::from_utf8_lossy(&original).as_ref())
+        );
         let output = apply(&next, fixed_time()).unwrap();
         assert_eq!(output.backups.len(), 1);
         assert_eq!(fs::read(&output.backups[0]).unwrap(), original);

@@ -257,3 +257,145 @@ pub fn saved(at: &str) -> String {
 pub fn numbered_quote(number: usize, quote: &str) -> String {
     format!("{number} · {quote}")
 }
+
+pub const OPEN_IMPORT: &str = "ルールの取り込み";
+pub const IMPORT_TITLE: &str = "ルールの取り込み";
+pub const IMPORT_SELECT_HEADING: &str = "取り込む指摘(確定したもの)";
+pub const IMPORT_SELECT_ALL: &str = "すべて選ぶ";
+pub const IMPORT_SELECT_NONE: &str = "選びを外す";
+pub const IMPORT_NO_FINDINGS: &str =
+    "取り込める確定した指摘がありません(確定しても、ルールにまだ入っていない指摘だけが出ます)。";
+pub const IMPORT_NO_RULES: &str =
+    "rules.json がありません。先に `jr rules init` で作ってください。";
+pub const IMPORT_START: &str = "案を作る";
+pub const IMPORT_RUNNING: &str = "案を作っています…";
+pub const IMPORT_RUNNING_REFINE: &str = "整えています…";
+pub const IMPORT_FAILED: &str = "案を作れませんでした";
+pub const IMPORT_PROPOSALS_HEADING: &str = "整える段の提案";
+pub const IMPORT_NO_PROPOSALS: &str = "案はありませんでした。";
+pub const IMPORT_PINNED: &str = "固定のルールを変える";
+pub const IMPORT_PINNED_NOTE: &str =
+    "固定のルールを変える案です。採るには理由が要ります。理由は rules/changes.jsonl に残ります。";
+pub const IMPORT_REASON_LABEL: &str = "固定のルールを変える理由";
+pub const IMPORT_REASON_PLACEHOLDER: &str = "なぜこの固定のルールを変えるか";
+pub const IMPORT_ADOPT: &str = "採る";
+pub const IMPORT_REMOVE_NOTE: &str = "落とす案は、既定では採りません。";
+pub const IMPORT_APPROVE: &str = "差分を承認して書き出す";
+pub const IMPORT_REDO: &str = "案を作り直す";
+pub const IMPORT_JUDGE: &str = "LLM のルールも検査して整え直す";
+pub const IMPORT_DIFF_HEADING: &str = "書き出しの差分";
+pub const IMPORT_DIFF_EMPTY: &str = "書き出しで書き換えるファイルはありません。";
+pub const IMPORT_NOTHING_PICKED: &str = "採る案がありません。";
+pub const IMPORT_BLOCKED: &str = "いまの選びでは書き出せません";
+pub const IMPORT_CONFLICTS: &str = "ぶつかり";
+pub const IMPORT_NOTES: &str = "経過";
+pub const IMPORT_DONE: &str = "書き出しました";
+pub const IMPORT_PARTIAL: &str = "rules.json は更新しましたが、記録か書き出しが終わっていません";
+pub const IMPORT_COMMIT_FAILED: &str = "書き出せませんでした";
+pub const IMPORT_STALE: &str =
+    "承認した差分と、書き出す差分が変わりました。画面を開き直してください。";
+pub const IMPORT_EXPORT_AGAIN: &str = "書き出しだけ、`jr rules export` でやり直してください。";
+pub const IMPORT_PLAN_WARNINGS: &str = "書き出しの警告";
+pub const IMPORT_NOT_JUDGED: &str = "LLM のルールのぶつかりは、まだ見ていません。";
+
+pub fn import_selected(chosen: usize, total: usize) -> String {
+    format!("確定 {total} 件のうち {chosen} 件を選んだ")
+}
+
+pub fn import_calls(count: usize) -> String {
+    format!("claude を {count} 回呼びます")
+}
+
+pub fn import_proposals(count: usize) -> String {
+    format!("{heading}({count})", heading = IMPORT_PROPOSALS_HEADING)
+}
+
+pub fn import_counts(adopted: usize, rejected: usize) -> String {
+    format!("提案:採る {adopted} · 採らない {rejected}")
+}
+
+pub fn import_version(from: u32, to: u32) -> String {
+    format!("ルールの取り込み:版 {from} → 版 {to}")
+}
+
+pub fn import_rules_usage(rules: usize, max_rules: usize) -> String {
+    format!("ルールの数 {rules} / {max_rules}")
+}
+
+pub fn import_chars_usage(chars: usize, max_chars: usize) -> String {
+    format!("長さ {chars} / {max_chars} 字")
+}
+
+pub fn import_from(ids: &[String]) -> String {
+    format!(
+        "指摘 {}",
+        ids.iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join("・")
+    )
+}
+
+pub fn import_needs(needs: &[usize]) -> String {
+    format!(
+        "前提の案 {}",
+        needs
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("・")
+    )
+}
+
+pub fn import_basis(basis: &[String]) -> String {
+    format!("頼るルール {}", basis.join("・"))
+}
+
+pub fn import_check(label: &str) -> String {
+    format!("検査:{label}")
+}
+
+pub fn import_conflict(example_of: &str, rule: &str, check: &str, text: &str) -> String {
+    format!("{example_of} の良い例「{text}」が {rule}({check})に引っかかる")
+}
+
+pub fn import_failed_finding(id: &str, reason: &str) -> String {
+    format!("指摘 #{id}: 案を作れなかった({reason})")
+}
+
+pub fn import_dropped(id: &str, reason: &str) -> String {
+    format!("指摘 #{id}: 当てられない案を捨てた({reason})")
+}
+
+pub fn import_empty_finding(id: &str) -> String {
+    format!("指摘 #{id}: 案なし")
+}
+
+pub fn import_other_failures(count: usize) -> String {
+    format!("ぶつかり以外の例の試験の不一致 {count} 件(ルール検査で確かめます)")
+}
+
+pub fn import_missing_reason(numbers: &[usize]) -> String {
+    format!(
+        "案 {} は固定のルールを変えます。理由を書いてください。",
+        numbers
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("・")
+    )
+}
+
+pub fn import_done(from: u32, to: u32) -> String {
+    format!(
+        "rules.json を版 {from} → {to} にして、ja-readability.md と CLAUDE.md を書き出しました。"
+    )
+}
+
+pub fn import_backup(path: &str) -> String {
+    format!("バックアップ: {path}")
+}
+
+pub fn import_stale(id: &str) -> String {
+    format!("指摘 #{id}: 取り込み済みか確定でなくなったので外した")
+}

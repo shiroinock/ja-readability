@@ -37,6 +37,8 @@ pub enum Page {
     Failed,
     Confirm,
     Checks,
+    Import,
+    ImportDiff,
 }
 
 pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()> {
@@ -53,6 +55,8 @@ pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()>
         Page::Failed => "failed",
         Page::Confirm => "confirm",
         Page::Checks => "checks",
+        Page::Import => "import",
+        Page::ImportDiff => "import-diff",
     };
     let path = dir.join(format!("{name}-{}.png", mode.name()));
     gpui_platform::application().run(move |cx: &mut App| {
@@ -74,6 +78,8 @@ pub fn run(dir: PathBuf, theme: Option<Theme>, page: Option<Page>) -> Result<()>
                 Page::Failed => FindingList::example_rewrite(true, window, cx),
                 Page::Confirm => FindingList::example_confirm(window, cx),
                 Page::Checks => FindingList::example_checks(window, cx),
+                Page::Import => FindingList::example_import(false, window, cx),
+                Page::ImportDiff => FindingList::example_import(true, window, cx),
             })
         });
         let handle = match handle.context(strings::OPEN_WINDOW) {

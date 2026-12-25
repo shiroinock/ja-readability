@@ -14,6 +14,8 @@ use ja_readability_core::matrix::{self, CheckStatus, MatrixReport};
 use ja_readability_core::proc::CancelHandle;
 use ja_readability_core::rules::Rules;
 
+use crate::import_flow as flow;
+
 #[derive(Subcommand)]
 pub enum Command {
     /// 指定したファイルからルールの正本を作る。
@@ -208,40 +210,22 @@ fn draft(
         !same_file(out, &dirs.rules_file()),
         "--out に rules.json は指定できません(別のファイルを指定してください)"
     );
-    let cli = ClaudeCli::from_dirs(dirs).context("claude を起動できません")?;
     eprintln!("jr: ルールの案: claude を {} 回呼ぶ", findings.len());
-    let results = import::draft_all(&cli, &rules, &findings, &CancelHandle::default());
-    let mut set = ProposalSet {
-        version: import::SET_VERSION,
-        base_rules_version: rules.version,
-        created_at: Local::now().to_rfc3339(),
-        proposals: Vec::new(),
-        refined: None,
-    };
-    let mut failed = 0;
-    for (id, result) in results {
-        match result {
-            Ok(draft) => {
-                for reason in &draft.dropped {
-                    eprintln!(
-                        "jr: 指摘 {id}: 当てられない案を捨てた({})",
-                        reason.escape_debug()
-                    );
-                }
-                if draft.proposals.is_empty() {
-                    writeln!(output, "指摘 {id}: 案なし")?;
-                }
-                set.proposals.extend(draft.proposals);
-            }
-            Err(error) => {
-                failed += 1;
-                eprintln!(
-                    "jr: 指摘 {id}: 案を作れなかった: {}",
-                    error.to_string().escape_debug()
-                );
-            }
-        }
+    let drafted = flow::draft(dirs, &rules, &findings, &CancelHandle::default())?;
+    for (id, reason) in &drafted.dropped {
+        eprintln!(
+            "jr: 指摘 {id}: 当てられない案を捨てた({})",
+            reason.escape_debug()
+        );
     }
+    for id in &drafted.empty {
+        writeln!(output, "指摘 {id}: 案なし")?;
+    }
+    for (id, reason) in &drafted.failed {
+        eprintln!("jr: 指摘 {id}: 案を作れなかった: {}", reason.escape_debug());
+    }
+    let failed = drafted.failed.len();
+    let set = drafted.set;
     if set.proposals.is_empty() {
         // 前の案のファイルを、空で上書きしない。
         ensure!(failed == 0, "案を作れなかった指摘が {failed} 件あります");
@@ -388,35 +372,7 @@ fn adopt(
     let mut numbers: Vec<usize> = if all {
         // 落とす案と、理由の無い固定のルールを変える案は、番号で選んだときだけ採る。
         // 採らない案があると、あとの案の「固定か」も、前提の案も変わるので、動かなくなるまで繰り返す。
-        let mut held: Vec<usize> = (1..=set.proposals.len())
-            .filter(|n| set.proposals[n - 1].op == import::Op::Remove)
-            .collect();
-        let mut rest: Vec<usize> = (1..=set.proposals.len())
-            .filter(|n| !held.contains(n))
-            .collect();
-        loop {
-            let proposals: Vec<&Proposal> = rest.iter().map(|n| &set.proposals[n - 1]).collect();
-            let flags = import::pinned_flags(&rules, &proposals);
-            let next: Vec<usize> = rest
-                .iter()
-                .zip(&flags)
-                .filter(|(n, flag)| {
-                    (**flag && !reasons.contains_key(*n))
-                        || set.proposals[**n - 1]
-                            .needs
-                            .iter()
-                            .any(|need| held.contains(need))
-                })
-                .map(|(n, _)| *n)
-                .collect();
-            // 外すと、あとの案の「固定か」が変わるので、いちばん前の 1 件だけを外して、やり直す。
-            let Some(&first) = next.first() else {
-                break;
-            };
-            rest.retain(|n| *n != first);
-            held.push(first);
-        }
-        held.sort_unstable();
+        let (rest, held) = flow::default_picks(&rules, &set, &reasons);
         if !held.is_empty() {
             eprintln!(
                 "jr: --all では、落とす案と、理由の無い固定のルールを変える案を採りません(案 {held:?} は --pick で選びます)"
@@ -496,20 +452,10 @@ fn adopt(
         });
     }
     let next = import::apply_with(&rules, &picks)?;
-    // 理由の記録を書けることを、置き換える前に確かめる。
-    let log = if logged.is_empty() {
-        None
-    } else {
-        Some(import::open_pinned_log(dirs).context("rules/changes.jsonl を開けません")?)
-    };
-    let backup = next.replace_expecting(dirs, now, Some(rules.version))?;
-    // 画面の出力が途中で閉じても理由が残るよう、置き換えた直後に書く。
-    let log_result = log.as_ref().map(|log| {
-        import::write_pinned_log(log, next.version, now, &logged).with_context(|| {
-            "rules.json は更新しましたが、固定のルールを変えた理由を changes.jsonl に書けませんでした。手で追記してください"
-        })
-    });
-    if let Some(Err(error)) = log_result {
+    let logged_refs: Vec<flow::Logged<'_>> = logged.clone();
+    let flow::Committed { backup, log_error } =
+        flow::commit(dirs, rules.version, &next, &logged_refs, now)?;
+    if let Some(error) = log_error {
         if let Some(path) = &backup {
             eprintln!("jr: バックアップ: {}", path.display());
         }
@@ -537,7 +483,7 @@ fn adopt(
     if let Some(path) = backup {
         writeln!(output, "バックアップ: {}", path.display())?;
     }
-    if log.is_some() {
+    if !logged.is_empty() {
         writeln!(
             output,
             "固定のルールを変えた理由を {} に残した",
@@ -556,8 +502,6 @@ fn refine(
     no_llm: bool,
     output: &mut impl Write,
 ) -> Result<()> {
-    use ja_readability_core::refine as r;
-
     let set = read_set(file)?;
     let rules = load(dirs)?;
     ensure!(
@@ -578,119 +522,18 @@ fn refine(
         set.refined.is_none(),
         "この案はすでに整えてあります(`draft` の案から整えてください)"
     );
-    let findings = Findings::new(dirs);
-    let sim = r::simulate(&rules, &set.proposals);
-    let mut notes = sim.notes.clone();
-    let mut judge_state = if judge {
-        match ClaudeCli::from_dirs(dirs)
-            .map_err(anyhow::Error::from)
-            .and_then(|cli| Judge::new(cli, Some(dirs.cache.join("judgements.json"))))
-        {
-            Ok(judge) => {
-                let plan = judge.plan(&sim.after, &matrix::llm_inputs(&sim.after, &findings));
-                eprintln!(
-                    "jr: LLM の判定: claude を {} 回呼ぶ(本文 {} 件。控えにある {} 件は聞かない)",
-                    plan.calls, plan.pending, plan.cached
-                );
-                Some(judge)
-            }
-            Err(error) => {
-                eprintln!(
-                    "jr: 警告: LLM の判定を流せません: {}",
-                    format!("{error:#}").escape_debug()
-                );
-                notes.push(format!("LLM の判定を流せなかった({error:#})"));
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let report = crate::checks::evaluate_unvalidated(dirs, &sim.after, None, judge_state.as_mut())?;
-    // 判定できなかった LLM のルールがあれば、判定を流したことにしない。
-    let unjudged: Vec<String> = report
-        .rules
-        .iter()
-        .filter(|row| {
-            row.check.as_deref() == Some("llm")
-                && row.status == ja_readability_core::matrix::CheckStatus::Unavailable
-        })
-        .map(|row| {
-            format!(
-                "{}({})",
-                row.rule_id,
-                row.reason.as_deref().unwrap_or("理由不明")
-            )
-        })
-        .collect();
-    if !unjudged.is_empty() && judge_state.is_some() {
-        let note = format!("LLM のルールを判定できなかった: {}", unjudged.join("、"));
-        eprintln!("jr: {}", note.escape_debug());
-        notes.push(note);
-    }
-    let mut refinement = r::refinement(
-        &sim.after,
-        &report,
-        judge_state.is_some() && unjudged.is_empty(),
-        Vec::new(),
-    );
-    let mut proposals = sim.proposals.clone();
-    let existing = proposals.len();
-    let cli = if no_llm {
-        None
-    } else {
-        match ClaudeCli::from_dirs(dirs) {
-            Ok(cli) => Some(cli),
-            Err(error) => {
-                // 機械の確かめは、claude が無くても結果に残す。
-                eprintln!(
-                    "jr: 整える案を作れなかった: {}",
-                    error.to_string().escape_debug()
-                );
-                notes.push(format!("整える案を作れなかった({error})"));
-                None
-            }
-        }
-    };
-    if let Some(cli) = cli {
-        eprintln!("jr: 整える案: claude を 1 回呼ぶ");
-        let mut request = r::RefineRequest::new(
-            &sim.after,
-            &sim.changed_by,
-            &refinement.conflicts,
-            &refinement.warnings,
-        );
-        request.base = proposals.len();
-        match cli.refine_proposals(&request, &sim.changed_by) {
-            Ok(draft) => {
-                for reason in &draft.dropped {
-                    eprintln!(
-                        "jr: 当てられない整える案を捨てた({})",
-                        reason.escape_debug()
-                    );
-                    notes.push(format!("整える案を捨てた({reason})"));
-                }
-                proposals.extend(draft.proposals);
-            }
-            Err(error) => {
-                eprintln!(
-                    "jr: 整える案を作れなかった: {}",
-                    error.to_string().escape_debug()
-                );
-                notes.push(format!("整える案を作れなかった({error})"));
-            }
-        }
-    }
-    refinement.notes = notes;
-    let refined = ProposalSet {
-        proposals,
-        refined: Some(refinement.clone()),
-        ..set
-    };
+    let flow::Refined {
+        set: refined,
+        existing,
+        ..
+    } = flow::refine(dirs, &rules, &set, judge, !no_llm, None, &mut |line| {
+        eprintln!("jr: {line}")
+    })?;
     let mut json = serde_json::to_vec_pretty(&refined)?;
     json.push(b'\n');
     import::write_json_atomic(out, &json)
         .with_context(|| format!("{} に書けません", out.display()))?;
+    let refinement = refined.refined.clone().expect("整えた結果がある");
 
     let usage = &refinement.usage;
     writeln!(
